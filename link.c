@@ -1,0 +1,1157 @@
+/* link.c - see link.h */
+#include "link.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <glob.h>
+#include <poll.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <unistd.h>
+
+enum { SOH = 0x01, STX = 0x02, EOT = 0x04, ACK = 0x06, NAK = 0x15, CAN = 0x18, CRC_REQ = 'C' };
+
+/*
+ * The Z180 serial port has almost no input buffer. Blocks go out in short
+ * bursts with a pause between them. 16 bytes every 2 ms works (3.6K a second);
+ * 32 bytes every 2 ms loses characters. A bad block makes the pause longer.
+ * Measured on an 18.432 MHz Z180 (SC722).
+ */
+#define BURST 16
+static const int gaps_us[] = { 2000, 4000, 8000 };
+
+#define TEMP_NAME "CPMXFER"         /* a free extension is added: CPMXFER.T00 and on */
+#define MAX_FILE (8u << 20)         /* CP/M 2.2 and 3 hold at most 8 MB in one file */
+#define TAIL 400
+
+struct Link {
+    int fd;
+    LinkText on_text;
+    gpointer user;
+    gint cancel;                /* atomic */
+    char *dead;                 /* why the port stopped working */
+    GString *tail;              /* the last characters the machine sent */
+    GPtrArray *drives;
+    char rom;                   /* letter of the ROM disk */
+    gboolean stale;             /* the drive letters must be read again */
+};
+
+G_DEFINE_QUARK(link-error-quark, link_error)
+
+#define FAIL(error, ...) g_set_error(error, LINK_ERROR, LINK_FAILED, __VA_ARGS__)
+
+/* Each pattern is compiled the first time it is used, and then kept. */
+static GRegex *regex(const char *pattern, GRegexCompileFlags flags)
+{
+    static GMutex lock;
+    static GHashTable *made;
+    g_mutex_lock(&lock);
+    if (!made)
+        made = g_hash_table_new(g_str_hash, g_str_equal);
+    GRegex *re = g_hash_table_lookup(made, pattern);
+    if (!re) {
+        GError *e = NULL;
+        re = g_regex_new(pattern, flags | G_REGEX_RAW | G_REGEX_NEWLINE_LF, 0, &e);
+        if (!re)
+            g_error("pattern %s: %s", pattern, e->message);
+        g_hash_table_insert(made, (gpointer)pattern, re);
+    }
+    g_mutex_unlock(&lock);
+    return re;
+}
+
+static gboolean matches(const char *pattern, const char *text)
+{
+    return g_regex_match(regex(pattern, 0), text, 0, NULL);
+}
+
+static char *strip_ansi(const char *text)
+{
+    return g_regex_replace_literal(
+        regex("\\x1b\\[[0-9;?]*[ -/]*[@-~]|\\x1b[()][A-Z0-9]|\\x1b[=>78DMEHc]", 0),
+        text, -1, 0, "", 0, NULL);
+}
+
+static gboolean blank(const char *s)
+{
+    return s[strspn(s, " \t\r\n\v\f")] == 0;
+}
+
+static double now(void)
+{
+    return g_get_monotonic_time() / 1e6;
+}
+
+/* --- ports --------------------------------------------------------------- */
+
+/* Serial ports, best names first. */
+char **link_find_ports(void)
+{
+    static const char *const patterns[] = { "/dev/serial/by-id/*", "/dev/ttyUSB*", "/dev/ttyACM*" };
+    GStrvBuilder *out = g_strv_builder_new();
+    GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    for (gsize i = 0; i < G_N_ELEMENTS(patterns); i++) {
+        glob_t g = { 0 };
+        if (glob(patterns[i], 0, NULL, &g) == 0)
+            for (gsize j = 0; j < g.gl_pathc; j++) {
+                char *real = realpath(g.gl_pathv[j], NULL);
+                if (real && g_hash_table_add(seen, g_strdup(real)))
+                    g_strv_builder_add(out, g.gl_pathv[j]);
+                free(real);
+            }
+        globfree(&g);
+    }
+    g_hash_table_unref(seen);
+    return g_strv_builder_unref_to_strv(out);
+}
+
+/* Names of other programs that have the port open, or NULL. */
+static char *port_users(const char *port)
+{
+    char *real = realpath(port, NULL);
+    if (!real)
+        return NULL;
+    GString *names = g_string_new(NULL);
+    DIR *proc = opendir("/proc");
+    for (struct dirent *p; proc && (p = readdir(proc));) {
+        if (!g_ascii_isdigit(p->d_name[0]) || atoi(p->d_name) == getpid())
+            continue;
+        char *dir = g_strdup_printf("/proc/%s/fd", p->d_name);
+        DIR *fds = opendir(dir);
+        for (struct dirent *f; fds && (f = readdir(fds));) {
+            char *path = g_build_filename(dir, f->d_name, NULL), target[512];
+            ssize_t n = readlink(path, target, sizeof target - 1);
+            g_free(path);
+            if (n < 0)
+                continue;
+            target[n] = 0;
+            if (strcmp(target, real))
+                continue;
+            char *comm = g_strdup_printf("/proc/%s/comm", p->d_name), *name = NULL;
+            if (g_file_get_contents(comm, &name, NULL, NULL))
+                g_string_append_printf(names, "%s%s", names->len ? ", " : "", g_strstrip(name));
+            g_free(name);
+            g_free(comm);
+            break;
+        }
+        if (fds)
+            closedir(fds);
+        g_free(dir);
+    }
+    if (proc)
+        closedir(proc);
+    free(real);
+    return g_string_free(names, names->len == 0);
+}
+
+Link *link_open(const char *port, LinkText on_text, gpointer user, GError **error)
+{
+    char *users = port_users(port);
+    if (users) {
+        FAIL(error, "The serial port is in use by %s. Close it and connect again.", users);
+        g_free(users);
+        return NULL;
+    }
+    int fd = open(port, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    struct termios t;
+    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) < 0 || tcgetattr(fd, &t) < 0) {
+        FAIL(error, "Cannot open the serial port: %s", g_strerror(errno));
+        if (fd >= 0)
+            close(fd);
+        return NULL;
+    }
+    /* flock only stops programs that also use flock. This stops the rest from opening it. */
+    ioctl(fd, TIOCEXCL);
+    cfmakeraw(&t);                      /* 8 bits, no parity, nothing changed on the way */
+    t.c_cflag &= ~(CSTOPB | CRTSCTS);
+    t.c_cflag |= CLOCAL | CREAD;
+    t.c_cc[VMIN] = t.c_cc[VTIME] = 0;
+    cfsetspeed(&t, B115200);
+    if (tcsetattr(fd, TCSANOW, &t) < 0) {
+        FAIL(error, "Cannot set up the serial port: %s", g_strerror(errno));
+        close(fd);
+        return NULL;
+    }
+    tcflush(fd, TCIFLUSH);
+    Link *l = g_new0(Link, 1);
+    l->fd = fd;
+    l->on_text = on_text;
+    l->user = user;
+    l->tail = g_string_new(NULL);
+    l->stale = TRUE;
+    return l;
+}
+
+void link_close(Link *l)
+{
+    if (!l)
+        return;
+    close(l->fd);
+    g_string_free(l->tail, TRUE);
+    g_clear_pointer(&l->drives, g_ptr_array_unref);
+    g_free(l->dead);
+    g_free(l);
+}
+
+void link_cancel(Link *l, gboolean on) { g_atomic_int_set(&l->cancel, on); }
+const char *link_dead(Link *l) { return l->dead; }
+void link_touched(Link *l) { l->stale = TRUE; }
+
+static void die(Link *l, const char *why)
+{
+    if (!l->dead)
+        l->dead = g_strdup_printf("The serial port stopped working: %s", why);
+}
+
+/* FALSE, with the error set, if the job must stop. Every loop asks this. */
+static gboolean carry_on(Link *l, GError **error)
+{
+    if (l->dead)
+        FAIL(error, "%s", l->dead);
+    else if (g_atomic_int_get(&l->cancel))
+        g_set_error(error, LINK_ERROR, LINK_CANCELLED, "Cancelled.");
+    else
+        return TRUE;
+    return FALSE;
+}
+
+static gsize port_read(Link *l, void *buf, gsize n, int ms)
+{
+    struct pollfd p = { .fd = l->fd, .events = POLLIN };
+    if (l->dead || poll(&p, 1, ms) <= 0)
+        return 0;
+    if (p.revents & (POLLERR | POLLHUP | POLLNVAL) && !(p.revents & POLLIN)) {
+        die(l, "it was unplugged");
+        return 0;
+    }
+    ssize_t got = read(l->fd, buf, n);
+    if (got > 0)
+        return got;
+    if (got == 0)
+        die(l, "it was unplugged");
+    else if (errno != EAGAIN && errno != EINTR)
+        die(l, g_strerror(errno));
+    return 0;
+}
+
+void link_write(Link *l, const void *data, gsize len)
+{
+    const guint8 *p = data;
+    while (len && !l->dead) {
+        ssize_t n = write(l->fd, p, len);
+        if (n > 0) {
+            p += n;
+            len -= n;
+        } else if (n == 0 || errno == EAGAIN) {
+            struct pollfd w = { .fd = l->fd, .events = POLLOUT };
+            int r = poll(&w, 1, 3000);
+            if (r == 0)
+                die(l, "it does not accept data");
+            else if (r > 0 && w.revents & (POLLERR | POLLHUP | POLLNVAL))
+                die(l, "it was unplugged");
+        } else if (n < 0 && errno != EINTR) {
+            die(l, g_strerror(errno));
+        }
+    }
+}
+
+static void write_byte(Link *l, guint8 b) { link_write(l, &b, 1); }
+
+/* --- names and text ------------------------------------------------------ */
+
+static char *clean_name(const char *s, gsize len, gsize max)
+{
+    GString *out = g_string_new(NULL);
+    for (gsize i = 0; i < len && out->len < max; i++) {
+        char c = g_ascii_toupper(s[i]);
+        if (c == '_' || c == ' ')
+            c = '-';
+        if (c >= '!' && c <= '~' && !strchr("<>.,;:=?*[]|/\\()\"", c))
+            g_string_append_c(out, c);
+    }
+    return g_string_free(out, FALSE);
+}
+
+/* Turn a PC file name into an 8.3 CP/M name that is not in taken. */
+char *link_cpm_name(const char *name, GHashTable *taken)
+{
+    const char *dot = strrchr(name, '.');
+    char *base, *ext;
+    if (dot && dot > name) {
+        base = clean_name(name, dot - name, 8);
+        ext = clean_name(dot + 1, strlen(dot + 1), 3);
+    } else {
+        base = clean_name(name, strlen(name), 8);
+        ext = g_strdup("");
+    }
+    if (!*base) {
+        g_free(base);
+        base = g_strdup("FILE");
+    }
+    char *full = NULL;
+    for (int n = 0;; n++) {
+        char mark[16] = "";
+        if (n)
+            g_snprintf(mark, sizeof mark, "~%d", n);
+        full = g_strdup_printf("%.*s%s%s%s", n ? (int)(8 - strlen(mark)) : 8, base, mark,
+                               *ext ? "." : "", ext);
+        if (!taken || !g_hash_table_contains(taken, full))
+            break;
+        g_free(full);
+    }
+    g_free(base);
+    g_free(ext);
+    return full;
+}
+
+static gboolean is_text(const guint8 *p, gsize n)
+{
+    for (gsize i = 0; i < n; i++)
+        if (!((p[i] >= 0x20 && p[i] < 0x7f) || (p[i] >= 8 && p[i] <= 13 && p[i] != 11)))
+            return FALSE;
+    return n && memchr(p, '\n', n);
+}
+
+/* Linux line ends to CP/M line ends. Anything that is not text is left alone. */
+GBytes *link_to_cpm_text(GBytes *data)
+{
+    gsize n;
+    const guint8 *p = g_bytes_get_data(data, &n);
+    if (!is_text(p, n))
+        return g_bytes_ref(data);
+    GByteArray *out = g_byte_array_sized_new(n + n / 16);
+    for (gsize i = 0; i < n; i++) {
+        if (p[i] == '\n' && (i == 0 || p[i - 1] != '\r'))
+            g_byte_array_append(out, (const guint8 *)"\r", 1);
+        g_byte_array_append(out, p + i, 1);
+    }
+    return g_byte_array_free_to_bytes(out);
+}
+
+/* CP/M text to Linux text: drop the end-of-file padding and the CRs. */
+GBytes *link_from_cpm_text(GBytes *data)
+{
+    gsize n, from;
+    const guint8 *p = g_bytes_get_data(data, &n);
+    from = n > 128 ? n - 128 : 0;
+    const guint8 *end = n ? memchr(p + from, 0x1a, n - from) : NULL;
+    gsize len = end ? (gsize)(end - p) : n;
+    if (!is_text(p, len))
+        return g_bytes_ref(data);
+    GByteArray *out = g_byte_array_sized_new(len);
+    for (gsize i = 0; i < len; i++)
+        if (!(p[i] == '\r' && i + 1 < len && p[i + 1] == '\n'))
+            g_byte_array_append(out, p + i, 1);
+    return g_byte_array_free_to_bytes(out);
+}
+
+/* --- drives and files as data -------------------------------------------- */
+
+Drive *drive_copy(const Drive *d)
+{
+    Drive *n = g_new(Drive, 1);
+    *n = *d;
+    n->device = g_strdup(d->device);
+    return n;
+}
+
+void drive_free(Drive *d)
+{
+    if (d)
+        g_free(d->device);
+    g_free(d);
+}
+
+gboolean drive_is_rom(const Drive *d) { return !strcmp(d->device, "MD1"); }
+
+char *drive_label(const Drive *d)
+{
+    if (!strcmp(d->device, "MD0"))
+        return g_strdup_printf("%c:  RAM disk (empties at power off)", d->letter);
+    if (drive_is_rom(d))
+        return g_strdup_printf("%c:  ROM disk (read only)", d->letter);
+    if (g_str_has_prefix(d->device, "IDE"))
+        return g_strdup_printf("%c:  CompactFlash slice %d.%d", d->letter, d->unit, d->sub);
+    return g_strdup_printf("%c:  %s:%d", d->letter, d->device, d->sub);
+}
+
+void cpm_file_free(CpmFile *f)
+{
+    if (f)
+        g_free(f->name);
+    g_free(f);
+}
+
+static int by_name(gconstpointer a, gconstpointer b)
+{
+    return strcmp((*(CpmFile *const *)a)->name, (*(CpmFile *const *)b)->name);
+}
+
+GPtrArray *link_parse_files(const char *out, char letter)
+{
+    GPtrArray *files = g_ptr_array_new_with_free_func((GDestroyNotify)cpm_file_free);
+    GMatchInfo *m;
+    g_regex_match(regex("^\\s*(\\d+)\\s+(\\d+)k\\s+\\d+\\s+(R/[OW])\\s+([A-P]):"
+                        "(\\()?([^\\s()]+)\\)?\\s*$", G_REGEX_MULTILINE), out, 0, &m);
+    for (; g_match_info_matches(m); g_match_info_next(m, NULL)) {
+        char **g = g_match_info_fetch_all(m);
+        if (g[4][0] == letter) {
+            CpmFile *f = g_new(CpmFile, 1);
+            f->name = g_strdup(g[6]);
+            f->records = atoi(g[1]);
+            f->read_only = !strcmp(g[3], "R/O");
+            f->system = g[5][0] == '(';
+            g_ptr_array_add(files, f);
+        }
+        g_strfreev(g);
+    }
+    g_match_info_free(m);
+    g_ptr_array_sort(files, by_name);
+    return files;
+}
+
+/* A>  J>  1A>  A0>  A0:NAME>  and ZPM3's  01:42 A0:SYSTEM> */
+gboolean link_ends_in_prompt(const char *text)
+{
+    return matches("(?:^|[\\r\\n])(?:\\d\\d:\\d\\d )?"
+                   "(?:\\d{1,2}[A-P]|[A-P]\\d{0,2})(?::[^>\\s]*)?>\\s*$", text);
+}
+
+/* --- reading and typing -------------------------------------------------- */
+
+static void add_text(GString *s, const guint8 *p, gsize n)
+{
+    for (gsize i = 0; i < n; i++)
+        if (p[i])
+            g_string_append_c(s, p[i]);
+}
+
+/* Read what has arrived, show it in the terminal, and add it to out. */
+static gsize read_text(Link *l, GString *out)
+{
+    guint8 buf[4096];
+    gsize n = port_read(l, buf, sizeof buf, 20);
+    if (!n)
+        return 0;
+    add_text(l->tail, buf, n);
+    if (l->tail->len > TAIL)
+        g_string_erase(l->tail, 0, l->tail->len - TAIL);
+    if (out)
+        add_text(out, buf, n);
+    l->on_text(buf, n, l->user);
+    return n;
+}
+
+gboolean link_poll(Link *l)
+{
+    GString *out = g_string_new(NULL);
+    read_text(l, out);
+    gboolean line = strchr(out->str, '\n') != NULL;
+    g_string_free(out, TRUE);
+    return line;
+}
+
+/* The last characters as they look on the screen. after gets what is on the
+ * line to the right of the cursor, which is where ZPM3 shows its guesses. */
+static char *screen_tail(Link *l, char **after)
+{
+    char *text = strip_ansi(l->tail->str);
+    GString *done = g_string_new(NULL), *line = g_string_new(NULL);
+    gsize x = 0;
+    for (char *p = text; *p; p++) {
+        if (*p == '\a')
+            continue;
+        if (*p == '\b') {
+            if (x)
+                x--;
+        } else if (*p == '\r' || *p == '\n') {
+            g_string_append_len(done, line->str, line->len);
+            g_string_append_c(done, *p);
+            g_string_truncate(line, 0);
+            x = 0;
+        } else {
+            if (x < line->len)
+                line->str[x] = *p;
+            else
+                g_string_append_c(line, *p);
+            x++;
+        }
+    }
+    if (after)
+        *after = g_strdup(line->str + x);
+    g_string_append_len(done, line->str, line->len);
+    g_string_free(line, TRUE);
+    g_free(text);
+    return g_string_free(done, FALSE);
+}
+
+gboolean link_at_prompt(Link *l)
+{
+    char *t = screen_tail(l, NULL);
+    gboolean yes = link_ends_in_prompt(t);
+    g_free(t);
+    return yes;
+}
+
+/* Type like a person: one key, then wait for its echo. */
+static void type_text(Link *l, const char *text)
+{
+    for (; *text && !l->dead; text++) {
+        write_byte(l, *text);
+        double end = now() + 0.05;
+        while (now() < end && !l->dead)
+            if (read_text(l, NULL))
+                break;
+    }
+}
+
+/* Type a command and press Return. */
+static void enter(Link *l, const char *text)
+{
+    type_text(l, text);
+    double end = now() + 0.1;
+    while (now() < end && !l->dead)
+        read_text(l, NULL);
+    char *after, *t = screen_tail(l, &after);
+    if (!blank(after))
+        type_text(l, "\x0b");           /* ZPM3 guessed the rest. Ctrl-K takes it away. */
+    g_free(after);
+    g_free(t);
+    /* The line just typed can look like the old prompt. Forget it. */
+    g_string_truncate(l->tail, 0);
+    write_byte(l, '\r');
+}
+
+/* Collect output until a prompt. Gives up after quiet seconds of silence. */
+static char *wait_prompt(Link *l, double quiet, GError **error)
+{
+    GString *out = g_string_new(NULL);
+    double last = now();
+    gboolean nudged = FALSE;
+    while (carry_on(l, error)) {
+        if (read_text(l, out)) {
+            last = now();
+            if (out->len > 400000) {
+                FAIL(error, "The machine keeps sending without a stop. Unplug the serial "
+                            "adapter, plug it in, and connect again.");
+                break;
+            }
+        } else if (now() - last > 0.12 && link_at_prompt(l)) {
+            char *clean = strip_ansi(out->str);
+            g_string_free(out, TRUE);
+            return clean;
+        } else if (now() - last > quiet) {
+            /* The machine sometimes holds output until one more key is sent. */
+            if (nudged) {
+                FAIL(error, "The machine did not come back to the CP/M prompt.");
+                break;
+            }
+            write_byte(l, '\r');
+            nudged = TRUE;
+            last = now();
+        }
+    }
+    g_string_free(out, TRUE);
+    return NULL;
+}
+
+#define AT_BOOT "The machine is at the Boot prompt. Start CP/M first: type C in the terminal."
+
+/* Make sure CP/M is waiting for a command, without disturbing a program. */
+static gboolean need_prompt(Link *l, GError **error)
+{
+    read_text(l, NULL);
+    char *tail = screen_tail(l, NULL);
+    gboolean boot = matches("Boot \\[H=Help\\]:\\s*$", tail);
+    gboolean busy = !blank(tail) && !link_ends_in_prompt(tail);
+    g_free(tail);
+    if (boot) {
+        FAIL(error, AT_BOOT);
+        return FALSE;
+    }
+    if (busy) {
+        FAIL(error, "The machine is not at a CP/M prompt. Finish the program that is running, "
+                    "or clear the line you started, then try again.");
+        return FALSE;
+    }
+    g_string_truncate(l->tail, 0);
+    write_byte(l, '\r');
+    double end = now() + 3;
+    while (now() < end) {
+        if (!carry_on(l, error))
+            return FALSE;
+        if (!read_text(l, NULL) && link_at_prompt(l))
+            return TRUE;
+    }
+    tail = screen_tail(l, NULL);
+    if (strstr(tail, "Boot ["))
+        FAIL(error, AT_BOOT);
+    else if (!blank(tail))
+        FAIL(error, "The machine answered, but not with a CP/M prompt. Look at the terminal.");
+    else
+        FAIL(error, "No answer from the machine. If its console is on the VGA screen, go to the "
+                    "Boot prompt and press the space bar two times in the terminal here.");
+    g_free(tail);
+    return FALSE;
+}
+
+G_GNUC_PRINTF(4, 5)
+static char *command(Link *l, double quiet, GError **error, const char *format, ...)
+{
+    va_list ap;
+    va_start(ap, format);
+    char *text = g_strdup_vprintf(format, ap);
+    va_end(ap);
+    enter(l, text);
+    g_free(text);
+    char *out = wait_prompt(l, quiet, error);
+    GMatchInfo *m = NULL;
+    if (out && g_regex_match(regex("(?:Bdos Err|CP/M Error) On [A-P][^\\r\\n]*", G_REGEX_CASELESS),
+                             out, 0, &m)) {
+        char *said = g_match_info_fetch(m, 0);
+        FAIL(error, "CP/M reports: %s", g_strstrip(said));
+        g_free(said);
+        g_clear_pointer(&out, g_free);
+    }
+    if (m)
+        g_match_info_free(m);
+    return out;
+}
+
+/* --- drives and files ---------------------------------------------------- */
+
+/* Find the ROM disk and list the drives. The letters change with the slice
+ * that was started, so they are never assumed. */
+static gboolean find_drives(Link *l, GError **error)
+{
+    if (!need_prompt(l, error))
+        return FALSE;
+    /* C: first. After a start from a slice it is the ROM disk. After a start
+     * from ROM it is slice 2.0, which has its own ASSIGN, or B: has it. */
+    for (const char *rom = "CB"; *rom; rom++) {
+        char *out = command(l, 8, error, "%c:ASSIGN", *rom);
+        if (!out)
+            return FALSE;
+        GPtrArray *found = g_ptr_array_new_with_free_func((GDestroyNotify)drive_free);
+        char rom_letter = 0;
+        GMatchInfo *m;
+        g_regex_match(regex("([A-P]):=([A-Z]+\\d*):(\\d+)\\s+[A-P]:=(\\d+)\\.(\\d+)", 0), out, 0, &m);
+        for (; g_match_info_matches(m); g_match_info_next(m, NULL)) {
+            char **g = g_match_info_fetch_all(m);
+            Drive *d = g_new(Drive, 1);
+            *d = (Drive){ g[1][0], g_strdup(g[2]), atoi(g[3]), atoi(g[4]) };
+            if (!rom_letter && drive_is_rom(d))
+                rom_letter = d->letter;
+            g_ptr_array_add(found, d);
+            g_strfreev(g);
+        }
+        g_match_info_free(m);
+        g_free(out);
+        if (!found->len) {
+            g_ptr_array_unref(found);
+            continue;
+        }
+        g_clear_pointer(&l->drives, g_ptr_array_unref);
+        l->drives = found;
+        if (!rom_letter) {
+            FAIL(error, "The ROM disk has no drive letter, so XM cannot be found.");
+            return FALSE;
+        }
+        l->rom = rom_letter;
+        l->stale = FALSE;
+        return TRUE;
+    }
+    FAIL(error, "Cannot find the RomWBW tools on B: or C:.");
+    return FALSE;
+}
+
+GPtrArray *link_read_drives(Link *l, GError **error)
+{
+    if (!find_drives(l, error))
+        return NULL;
+    GPtrArray *out = g_ptr_array_new_with_free_func((GDestroyNotify)drive_free);
+    for (guint i = 0; i < l->drives->len; i++)
+        g_ptr_array_add(out, drive_copy(l->drives->pdata[i]));
+    return out;
+}
+
+/* Stop if the letter now means a different disk. */
+gboolean link_check_drive(Link *l, const Drive *want, GError **error)
+{
+    if (!(l->stale ? find_drives(l, error) : need_prompt(l, error)))
+        return FALSE;
+    for (guint i = 0; i < l->drives->len; i++) {
+        const Drive *d = l->drives->pdata[i];
+        if (d->letter == want->letter && d->sub == want->sub && !strcmp(d->device, want->device))
+            return TRUE;
+    }
+    FAIL(error, "Drive %c: is a different disk now. Press Refresh and choose the drive again.",
+         want->letter);
+    return FALSE;
+}
+
+GPtrArray *link_list_files(Link *l, const Drive *d, GError **error)
+{
+    if (!link_check_drive(l, d, error))
+        return NULL;
+    char *out = command(l, 15, error, "%c:STAT %c:*.*", l->rom, d->letter);
+    if (!out)
+        return NULL;
+    GPtrArray *files = link_parse_files(out, d->letter);
+    char *lower = g_ascii_strdown(out, -1);
+    if (!files->len && !strstr(lower, "not found")) {
+        FAIL(error, "Cannot read the list of files on %c:.", d->letter);
+        g_clear_pointer(&files, g_ptr_array_unref);
+    }
+    g_free(lower);
+    g_free(out);
+    return files;
+}
+
+static CpmFile *find_file(GPtrArray *files, const char *name)
+{
+    for (guint i = 0; i < files->len; i++)
+        if (!strcmp(((CpmFile *)files->pdata[i])->name, name))
+            return files->pdata[i];
+    return NULL;
+}
+
+/* CP/M calls it ERA. ZPM3 has no ERA and calls it ERASE. */
+static gboolean either_command(Link *l, const char *a, const char *b, const char *args,
+                               GError **error)
+{
+    const char *names[] = { a, b };
+    for (int i = 0; i < 2; i++) {
+        char *out = command(l, 8, error, "%s %s", names[i], args);
+        if (!out)
+            return FALSE;
+        /* An unknown command comes back as  ERA?  on its own line. */
+        gboolean unknown = FALSE;
+        char **lines = g_strsplit_set(out, "\r\n", -1);
+        for (char **p = lines; *p; p++) {
+            char *s = g_strchug(*p);
+            if (g_str_has_prefix(s, names[i])) {
+                s += strlen(names[i]);
+                unknown |= *s == '?' || (*s == ' ' && s[1] == '?');
+            }
+        }
+        g_strfreev(lines);
+        g_free(out);
+        if (!unknown)
+            return TRUE;
+    }
+    FAIL(error, "This system has no %s or %s command.", a, b);
+    return FALSE;
+}
+
+static gboolean erase(Link *l, const Drive *d, const char *name, GError **error)
+{
+    char *args = g_strdup_printf("%c:%s", d->letter, name);
+    gboolean ok = either_command(l, "ERA", "ERASE", args, error);
+    g_free(args);
+    return ok;
+}
+
+/* --- XMODEM -------------------------------------------------------------- */
+
+static guint16 crc16(const guint8 *p, gsize n)
+{
+    guint16 crc = 0;
+    while (n--) {
+        crc ^= *p++ << 8;
+        for (int i = 0; i < 8; i++)
+            crc = crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1;
+    }
+    return crc;
+}
+
+/* The first real reason in XM's "++ reason ++" messages, or NULL. After a
+ * cancel of ours, XM also talks about the cancel. That is not a reason. */
+static char *xm_reason(const char *out)
+{
+    char *found = NULL;
+    GMatchInfo *m;
+    g_regex_match(regex("\\+\\+ *(.+?) *\\+\\+", 0), out, 0, &m);
+    for (; !found && g_match_info_matches(m); g_match_info_next(m, NULL)) {
+        char *said = g_match_info_fetch(m, 1), *lower = g_ascii_strdown(said, -1);
+        if (!strstr(lower, "cancel") && !strstr(lower, "deleted"))
+            found = g_strdup(said);
+        g_free(lower);
+        g_free(said);
+    }
+    g_match_info_free(m);
+    return found;
+}
+
+/* Start XM and wait until it is ready for the transfer. */
+static char *start_xm(Link *l, const char *text, GError **error)
+{
+    enter(l, text);
+    GString *out = g_string_new(NULL);
+    double end = now() + 20;
+    while (carry_on(l, error)) {
+        gsize n = read_text(l, out);
+        if (strstr(out->str, "pause, Ctrl-X\r\n"))
+            return g_string_free(out, FALSE);
+        if (!n && link_at_prompt(l)) {
+            char *why = xm_reason(out->str);
+            FAIL(error, "XM reports: %s", why ? why : "no reason given");
+            g_free(why);
+            break;
+        }
+        if (now() > end) {
+            FAIL(error, "XM did not start.");
+            break;
+        }
+    }
+    g_string_free(out, TRUE);
+    return NULL;
+}
+
+/* Cancel XM and get back to the prompt. Works with cancel already set.
+ * Returns what XM said. */
+static char *stop_xm(Link *l)
+{
+    /* Let the block that is on its way finish. XM does not listen before that. */
+    guint8 buf[4096];
+    GString *rest = g_string_new(NULL);
+    double end = now() + 5, last = now();
+    while (now() < end && now() - last < 0.4 && !l->dead) {
+        gsize n = port_read(l, buf, sizeof buf, 20);
+        if (n) {
+            add_text(rest, buf, n);
+            if (rest->len > TAIL)
+                g_string_erase(rest, 0, rest->len - TAIL);
+            last = now();
+        }
+    }
+    if (matches("\\+\\+\\s+(?:\\d\\d:\\d\\d )?\\S{1,12}>\\s*$", rest->str)) {
+        /* XM had already stopped by itself, with a message. */
+        g_string_assign(l->tail, rest->str);
+        char *said = g_strdup(strstr(rest->str, "++"));
+        l->on_text((const guint8 *)"\r\n", 2, l->user);
+        l->on_text((const guint8 *)said, strlen(said), l->user);
+        g_string_free(rest, TRUE);
+        return said;
+    }
+    g_string_truncate(l->tail, 0);
+    g_string_truncate(rest, 0);
+    for (int i = 0; i < 6 && !l->dead; i++) {
+        /* XM wants two, between 0.1 and 1 second apart. */
+        write_byte(l, CAN);
+        g_usleep(400000);
+        write_byte(l, CAN);
+        end = now() + 2.5;
+        while (now() < end && !l->dead)
+            if (!read_text(l, rest) && link_at_prompt(l))
+                return g_string_free(rest, FALSE);
+    }
+    return g_string_free(rest, FALSE);
+}
+
+/* Read up to n bytes for the transfer. They do not go to the terminal.
+ * Returns how many came, or -1 if the job must stop. */
+static int raw(Link *l, guint8 *buf, int n, double seconds, GError **error)
+{
+    int got = 0;
+    double end = now() + seconds;
+    while (got < n && now() < end) {
+        if (!carry_on(l, error))
+            return -1;
+        got += port_read(l, buf + got, n - got, 20);
+    }
+    return got;
+}
+
+typedef struct {
+    LinkProgress progress;
+    gpointer user;
+    GByteArray *data;
+} Transfer;
+
+typedef gboolean (*Body)(Link *l, const char *xm_said, Transfer *t, GError **error);
+
+static gboolean transfer(Link *l, const char *text, Body body, Transfer *t, GError **error)
+{
+    char *out = start_xm(l, text, error);
+    if (!out)
+        return FALSE;
+    GError *e = NULL;
+    gboolean ok = body(l, out, t, &e);
+    g_free(out);
+    if (ok) {
+        g_string_truncate(l->tail, 0);
+        out = wait_prompt(l, 10, error);
+        ok = out != NULL;
+        g_free(out);
+        return ok;
+    }
+    char *said = stop_xm(l), *why = xm_reason(said);
+    if (why && !g_error_matches(e, LINK_ERROR, LINK_CANCELLED)) {
+        FAIL(error, "%s XM reports: %s", e->message, why);
+        g_error_free(e);
+    } else {
+        g_propagate_error(error, e);
+    }
+    if (!l->dead && !link_at_prompt(l))
+        g_prefix_error(error, "XM did not stop, so the machine is not at the CP/M prompt. "
+                              "Press Ctrl-X twice in the terminal, or reset it.\n\n");
+    g_free(why);
+    g_free(said);
+    return FALSE;
+}
+
+static gboolean receive_body(Link *l, const char *xm_said, Transfer *t, GError **error)
+{
+    gsize total = 0;
+    const char *p = strstr(xm_said, "File size:");
+    if (p)
+        total = (gsize)atoi(p + strlen("File size:")) * 128;
+    guint8 head, b[1028], expect = 1;
+    int bad = 0, got;
+    gboolean started = FALSE;
+    write_byte(l, CRC_REQ);
+    for (;;) {
+        if ((got = raw(l, &head, 1, 3, error)) < 0)
+            return FALSE;
+        if (got && head == EOT) {
+            write_byte(l, ACK);
+            break;
+        }
+        if (got && head == CAN) {
+            FAIL(error, "The machine stopped the transfer.");
+            return FALSE;
+        }
+        int size = !got ? 0 : head == SOH ? 128 : head == STX ? 1024 : 0;
+        gboolean ok = FALSE;
+        if (size) {
+            if ((got = raw(l, b, size + 4, 4, error)) < 0)
+                return FALSE;
+            ok = got == size + 4 && (b[0] ^ b[1]) == 0xff && crc16(b + 2, size + 2) == 0;
+        }
+        if (!ok) {
+            if (++bad > 10) {
+                FAIL(error, "Too many bad blocks.");
+                return FALSE;
+            }
+            while ((got = raw(l, b, 256, 0.3, error)) > 0)
+                ;
+            if (got < 0)
+                return FALSE;
+            write_byte(l, started ? NAK : CRC_REQ);
+            continue;
+        }
+        started = TRUE;
+        if (b[0] == expect) {
+            if (t->data->len + size > MAX_FILE) {
+                FAIL(error, "More came than a CP/M file can hold. The copy is not right.");
+                return FALSE;
+            }
+            g_byte_array_append(t->data, b + 2, size);
+            expect++;
+            bad = 0;
+        } else if (b[0] != (guint8)(expect - 1)) {
+            FAIL(error, "The blocks arrived in the wrong order.");
+            return FALSE;
+        }
+        write_byte(l, ACK);
+        if (t->progress)
+            t->progress(t->data->len, total, t->user);
+    }
+    if (total && t->data->len != total) {
+        FAIL(error, "The copy is %u bytes but the file is %zu.", t->data->len, total);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Copy one file from the machine. */
+GBytes *link_receive(Link *l, const Drive *d, const char *name,
+                     LinkProgress progress, gpointer user, GError **error)
+{
+    Transfer t = { progress, user, g_byte_array_new() };
+    char *text = g_strdup_printf("%c:XM SK %c:%s", l->rom, d->letter, name);
+    gboolean ok = transfer(l, text, receive_body, &t, error);
+    g_free(text);
+    if (ok)
+        return g_byte_array_free_to_bytes(t.data);
+    g_byte_array_unref(t.data);
+    return NULL;
+}
+
+static gboolean send_body(Link *l, const char *xm_said, Transfer *t, GError **error)
+{
+    (void)xm_said;
+    guint8 reply = 0, pkt[1029];
+    int got;
+    double end = now() + 30;
+    do {
+        if ((got = raw(l, &reply, 1, 1, error)) < 0)
+            return FALSE;
+        if (now() > end) {
+            FAIL(error, "XM did not ask for the file.");
+            return FALSE;
+        }
+    } while (!got || reply != CRC_REQ);
+
+    const guint8 *data = t->data->data;
+    gsize pos = 0, total = t->data->len;
+    guint8 num = 1;
+    int bad = 0;
+    guint slow = 0;
+    while (pos < total) {
+        int size = total - pos >= 1024 && bad < 4 ? 1024 : 128;
+        pkt[0] = size == 1024 ? STX : SOH;
+        pkt[1] = num;
+        pkt[2] = 0xff - num;
+        memcpy(pkt + 3, data + pos, size);
+        guint16 crc = crc16(pkt + 3, size);
+        pkt[3 + size] = crc >> 8;
+        pkt[4 + size] = crc & 0xff;
+        tcflush(l->fd, TCIFLUSH);
+        for (int i = 0; i < size + 5; i += BURST) {
+            link_write(l, pkt + i, MIN(BURST, size + 5 - i));
+            tcdrain(l->fd);
+            g_usleep(gaps_us[slow]);
+        }
+        end = now() + 15;
+        do {
+            if ((got = raw(l, &reply, 1, 1, error)) < 0)
+                return FALSE;
+        } while (now() < end && !(got && (reply == ACK || reply == NAK || reply == CAN)));
+        if (got && reply == ACK) {
+            pos += size;
+            num++;
+            bad = 0;
+            if (t->progress)
+                t->progress(pos, total, t->user);
+        } else if (got && reply == CAN) {
+            FAIL(error, "The machine stopped the transfer. The disk could be full.");
+            return FALSE;
+        } else {
+            slow = MIN(slow + 1, G_N_ELEMENTS(gaps_us) - 1);
+            if (++bad > 10) {
+                FAIL(error, "Too many bad blocks.");
+                return FALSE;
+            }
+        }
+    }
+    for (int i = 0; i < 10; i++) {
+        write_byte(l, EOT);
+        if ((got = raw(l, &reply, 1, 5, error)) < 0)
+            return FALSE;
+        if (got && reply == ACK)
+            return TRUE;
+    }
+    FAIL(error, "The machine did not confirm the end of the file.");
+    return FALSE;
+}
+
+static gboolean send_file(Link *l, const Drive *d, const char *name, GBytes *data,
+                          LinkProgress progress, gpointer user, GError **error)
+{
+    gsize n;
+    const guint8 *p = g_bytes_get_data(data, &n);
+    if (!n) {
+        FAIL(error, "The file is empty. XMODEM cannot send an empty file.");
+        return FALSE;
+    }
+    Transfer t = { progress, user, g_byte_array_sized_new(n + 128) };
+    g_byte_array_append(t.data, p, n);
+    while (t.data->len % 128)
+        g_byte_array_append(t.data, (const guint8 *)"\x1a", 1);
+    char *text = g_strdup_printf("%c:XM R %c:%s", l->rom, d->letter, name);
+    gboolean ok = transfer(l, text, send_body, &t, error);
+    g_free(text);
+    g_byte_array_unref(t.data);
+    return ok;
+}
+
+/*
+ * Copy one file to the machine.
+ *
+ * XM refuses a name that exists. To replace a file, the new one goes over
+ * under a temporary name first, so a failed copy leaves the old file alone.
+ */
+gboolean link_send(Link *l, const Drive *d, const char *name, GBytes *data, gboolean replace,
+                   LinkProgress progress, gpointer user, GError **error)
+{
+    if (!replace)
+        return send_file(l, d, name, data, progress, user, error);
+
+    GPtrArray *files = link_list_files(l, d, error);
+    if (!files)
+        return FALSE;
+    gboolean there = find_file(files, name) != NULL;
+    /* Two names that are not in use: one for the new copy, one to keep the old file. */
+    char *spare[2] = { NULL, NULL };
+    for (int n = 0, k = 0; n < 100 && k < 2; n++) {
+        char *try = g_strdup_printf("%s.T%02d", TEMP_NAME, n);
+        if (find_file(files, try) || !strcmp(try, name))
+            g_free(try);
+        else
+            spare[k++] = try;
+    }
+    g_ptr_array_unref(files);
+    gboolean ok = FALSE;
+    if (!spare[1]) {
+        FAIL(error, "%c: has no free CPMXFER.Tnn name to copy through.", d->letter);
+    } else if (!there) {
+        ok = send_file(l, d, name, data, progress, user, error);
+    } else if (send_file(l, d, spare[0], data, progress, user, error)) {
+        /* The old file is only erased once the new one has its name. */
+        if (!link_rename(l, d, name, spare[1], error)) {
+            g_prefix_error(error, "The new copy is on %c: as %s. ", d->letter, spare[0]);
+        } else if (!link_rename(l, d, spare[0], name, error)) {
+            GError *back = NULL;
+            link_rename(l, d, spare[1], name, &back);
+            g_prefix_error(error, back ? "The old file is now %s and the new copy is %s. "
+                                       : "The old file is back. The new copy is %s. ",
+                           back ? spare[1] : spare[0], spare[0]);
+            g_clear_error(&back);
+        } else if (!erase(l, d, spare[1], error)) {
+            g_prefix_error(error, "The copy worked. The old file is still on %c: as %s. ",
+                           d->letter, spare[1]);
+        } else {
+            ok = TRUE;
+        }
+    }
+    g_free(spare[0]);
+    g_free(spare[1]);
+    return ok;
+}
+
+/* Erase one file, and check that it went. */
+gboolean link_erase(Link *l, const Drive *d, const char *name, GError **error)
+{
+    if (!erase(l, d, name, error))
+        return FALSE;
+    GPtrArray *files = link_list_files(l, d, error);
+    if (!files)
+        return FALSE;
+    gboolean gone = !find_file(files, name);
+    g_ptr_array_unref(files);
+    if (!gone)
+        FAIL(error, "It is still on %c: after %s.", d->letter, "ERA");
+    return gone;
+}
+
+/* Rename one file, and check that it worked. */
+gboolean link_rename(Link *l, const Drive *d, const char *from, const char *to, GError **error)
+{
+    char *args = g_strdup_printf("%c:%s=%c:%s", d->letter, to, d->letter, from);
+    gboolean ok = either_command(l, "REN", "RENAME", args, error);
+    g_free(args);
+    GPtrArray *files = ok ? link_list_files(l, d, error) : NULL;
+    if (!files)
+        return FALSE;
+    ok = find_file(files, to) && !find_file(files, from);
+    g_ptr_array_unref(files);
+    if (!ok)
+        FAIL(error, "CP/M did not rename it.");
+    return ok;
+}

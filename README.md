@@ -1,0 +1,112 @@
+# PIPLine
+
+<img src="pipline.png" width="200" alt="PIPLine icon">
+
+A Linux program that copies files to and from a CP/M machine running
+[RomWBW](https://github.com/wwarthen/RomWBW), over the serial console. Your PC
+folder is on the left, a CP/M drive is on the right, and the machine's console
+is in a terminal below.
+
+Nothing has to be installed on the CP/M machine. PIPLine uses the tools that are
+already on the RomWBW ROM disk.
+
+It is written in C, with GTK 4 for the window and VTE for the terminal.
+
+## What you need
+
+* Linux with GTK 4.14 or newer, VTE for GTK 4, and a C compiler
+* A RomWBW machine with its console on a serial port, at 115200 baud
+
+On Arch:
+
+    sudo pacman -S --needed base-devel gtk4 vte4
+
+On Debian or Ubuntu:
+
+    sudo apt install build-essential libgtk-4-dev libvte-2.91-gtk4-dev
+
+## Build it and start it
+
+    make
+    ./pipline
+
+To build it and put it in your apps menu:
+
+    ./install.sh
+
+It lists USB serial adapters. For any other serial port, name it:
+
+    ./pipline --port /dev/ttyS0
+
+Close any other terminal program first. Only one program can use the serial
+port. If the port will not open, your user probably needs to be in the `uucp`
+group (Arch) or the `dialout` group (Debian, Ubuntu).
+
+## Use it
+
+1. Get the machine to a CP/M prompt in the terminal. If the console is on a
+   video card, go to the RomWBW `Boot` prompt and press **Move console here**.
+   Then start CP/M.
+2. Press **Refresh** and choose the CP/M drive.
+3. Select files and press **Copy to CP/M** or **Copy to PC**. Hold Ctrl or
+   Shift to select more than one.
+
+You can see each CP/M command in the terminal as PIPLine types it.
+
+* It asks before it replaces a file. The new file goes over under a spare
+  name first (`CPMXFER.T00`, or the next free one). The old file is only erased
+  once the new one has its proper name, so a failure at any step leaves one
+  good copy, and the message says where it is. The drive needs space for both.
+* Names that do not fit CP/M are shortened. It shows you the new names first.
+* **Convert text files** changes the line ends in plain text, both ways. It
+  does not change programs. Turn it off to get an exact copy.
+* **View**, **Rename**, **Delete** and **New folder** in the middle work on
+  the list you used last. The line above them says which. They are also in
+  the right-click menu, with Copy. Right-click on a selected file to keep the
+  whole selection; right-click on another file to choose only that one. Delete
+  and F2 (rename) work from the keyboard while a list has the keyboard.
+* **Delete** sends PC files to the Trash. If the folder has no Trash, as on
+  some network drives, it asks again before it deletes them for good. On CP/M
+  it uses ERA, and CP/M has no Trash, so it asks first. It cannot erase or
+  rename read only files, or anything on the ROM disk.
+* **View** shows a text file in a window, or a hex dump for a program. A CP/M
+  file is read over the serial port to do this, but it is not saved on the PC.
+* CP/M stores files in 128-byte blocks, so a program that comes back can be up
+  to 127 bytes longer than the original.
+* It works in the user area that the prompt is in, normally 0.
+* In the terminal, Ctrl+Shift+C copies, Ctrl+Shift+V pastes, and Shift+Page Up
+  scrolls back.
+* **Config > Colours and text size** sets the text colour, background and text
+  size of each file list and of the terminal. With **Fit the terminal text to
+  the pane** ticked, the terminal uses the largest text that shows the whole
+  screen. Untick it to choose a size. The terminal then fills the pane, like any
+  terminal, with as many columns and lines as fit. The size it has now is shown
+  at the top right, next to the lines choice. **Defaults** puts everything back.
+* **Show tooltips** in the same window turns the notes that come up over
+  buttons on and off.
+* The menus have no keyboard shortcuts, because every key goes to the machine.
+  WordStar uses Ctrl+Q, for one.
+
+## What it has been tested on
+
+An RCBus system with an SC722 Z180 CPU card at 18.432 MHz, running RomWBW.
+
+## How it works
+
+It types `ASSIGN` to find the drive letters, `STAT` to list files, and `XM` to
+copy with XMODEM. The drive letters change with the slice that was started, so
+it reads them again each time the terminal has been used.
+
+| File | What it is |
+|---|---|
+| `main.c` | The window |
+| `link.c` | CP/M commands and XMODEM |
+| `tests/` | Checks that need no machine: `make check` |
+
+## Credits
+
+Written by John Scherer. Developed with the help of Claude, by Anthropic.
+
+## License
+
+MIT. See `LICENSE`.

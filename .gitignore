@@ -1,0 +1,6 @@
+/pipline
+/resources.c
+*.o
+/tests/test_link
+.nfs*
+/PIPLine_icon.jpg

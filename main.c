@@ -1,0 +1,2507 @@
+/*
+ * PIPLine - copy files between this PC and a RomWBW CP/M machine.
+ *
+ * The PC folder is on the left and a CP/M drive is on the right. The terminal
+ * below is the machine's serial console. See README.md.
+ *
+ * Two threads: the window, and a worker that owns the serial port. The window
+ * gives the worker keys and jobs. The worker gives everything back with post().
+ */
+#include "link.h"
+
+#include <errno.h>
+#include <glib/gstdio.h>
+#include <gtk/gtk.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vte/vte.h>
+
+#define APP_ID "org.rcbus.PIPLine"
+#define PICTURE "/org/rcbus/PIPLine/pipline.png"
+
+/* --- one line in a file list --------------------------------------------- */
+
+#define ROW_TYPE (row_get_type())
+G_DECLARE_FINAL_TYPE(Row, row, PIPLINE, ROW, GObject)
+struct _Row {
+    GObject parent;
+    char *name, *path, *notes;
+    gint64 size, time;
+    gboolean folder, read_only;
+};
+G_DEFINE_FINAL_TYPE(Row, row, G_TYPE_OBJECT)
+
+static void row_finalize(GObject *o)
+{
+    Row *r = PIPLINE_ROW(o);
+    g_free(r->name);
+    g_free(r->path);
+    g_free(r->notes);
+    G_OBJECT_CLASS(row_parent_class)->finalize(o);
+}
+static void row_class_init(RowClass *c) { G_OBJECT_CLASS(c)->finalize = row_finalize; }
+static void row_init(Row *r) { (void)r; }
+
+typedef enum { COL_NAME, COL_SIZE, COL_BYTES, COL_DATE, COL_NOTES } Column;
+
+/* --- the worker ---------------------------------------------------------- */
+
+typedef struct {
+    char *path, *name;          /* on the PC, and on CP/M */
+    gboolean replace;
+    int records;                /* size to expect on CP/M after the copy */
+} Item;
+
+typedef struct Job Job;
+typedef struct Worker Worker;
+struct Job {
+    void (*run)(Job *j, Link *l);       /* in the worker */
+    void (*done)(Job *j);               /* in the window */
+    GError *error;
+    GBytes *data;                       /* a file to view */
+    char *to;                           /* a new name */
+    Drive *drive;
+    char want;                          /* drive letter to show */
+    gboolean quiet, convert, cancelled;
+    char *folder;
+    GPtrArray *drives, *files, *items;
+    int good;
+    GString *bad;
+    Worker *worker;                     /* these two are for on_progress */
+    char *label;
+};
+
+struct Worker {
+    int number;                 /* tells an old worker's messages from a new one's */
+    char *port;
+    GThread *thread;
+    GAsyncQueue *keys, *jobs;
+    gint quit;                  /* atomic */
+    GMutex lock;                /* for link, which the window uses only to cancel */
+    Link *link;
+};
+
+/* Everything the window has. */
+static struct {
+    GtkWindow *window;
+    GtkDropDown *ports, *drives, *rows;
+    GtkWidget *connect, *takeover, *convert, *path, *refresh, *send, *get, *cancel, *bar, *status;
+    GtkWidget *side_label, *del, *ren, *view, *mkdir, *pc_menu, *cpm_menu;
+    gboolean cpm_side;                  /* Delete, Rename and View work on the CP/M list */
+    GtkWidget *panes, *split, *term_area, *term, *term_size;
+    GtkColumnView *pc_view, *cpm_view;
+    GListStore *pc_files, *cpm_files;
+    GtkMultiSelection *pc_pick, *cpm_pick;
+    GFileMonitor *watch;
+    char **port_names;
+    GPtrArray *drive_list;
+    char *folder;
+    char *drive_letter;
+    GKeyFile *settings;
+    Worker *worker;
+    int worker_number;
+    gboolean connected, busy, filling;
+    guint reload_timer, fit_timer;
+    GtkCssProvider *look_css;
+    GtkWidget *look_window;
+    gboolean filling_look;
+    /* command line */
+    char *port_option;
+    gboolean no_connect;
+} app;
+
+typedef enum { MSG_TEXT, MSG_CONNECTED, MSG_LOST, MSG_PROGRESS, MSG_JOB } MessageKind;
+typedef struct {
+    MessageKind kind;
+    int worker;
+    GBytes *bytes;
+    char *text;
+    gsize done, total;
+    Job *job;
+} Message;
+
+static void item_free(Item *i)
+{
+    g_free(i->path);
+    g_free(i->name);
+    g_free(i);
+}
+
+static Job *job_new(void (*run)(Job *, Link *), void (*done)(Job *))
+{
+    Job *j = g_new0(Job, 1);
+    j->run = run;
+    j->done = done;
+    j->bad = g_string_new(NULL);
+    return j;
+}
+
+static void job_free(Job *j)
+{
+    g_clear_error(&j->error);
+    g_clear_pointer(&j->data, g_bytes_unref);
+    g_free(j->to);
+    drive_free(j->drive);
+    g_free(j->folder);
+    g_free(j->label);
+    g_clear_pointer(&j->drives, g_ptr_array_unref);
+    g_clear_pointer(&j->files, g_ptr_array_unref);
+    g_clear_pointer(&j->items, g_ptr_array_unref);
+    g_string_free(j->bad, TRUE);
+    g_free(j);
+}
+
+static gboolean deliver(gpointer data);
+
+static void message_free(gpointer data)
+{
+    Message *m = data;
+    if (m->bytes)
+        g_bytes_unref(m->bytes);
+    if (m->job)
+        job_free(m->job);
+    g_free(m->text);
+    g_free(m);
+}
+
+static void post(Worker *w, Message m)
+{
+    m.worker = w->number;
+    g_idle_add_full(G_PRIORITY_DEFAULT, deliver, g_memdup2(&m, sizeof m), message_free);
+}
+
+static void on_text(const guint8 *data, gsize len, gpointer user)
+{
+    post(user, (Message){ .kind = MSG_TEXT, .bytes = g_bytes_new(data, len) });
+}
+
+static void on_progress(gsize done, gsize total, gpointer user)
+{
+    Job *j = user;
+    post(j->worker, (Message){ .kind = MSG_PROGRESS, .text = g_strdup(j->label),
+                               .done = done, .total = total });
+}
+
+static void worker_step(Worker *w, Link *l)
+{
+    Job *j = g_async_queue_try_pop(w->jobs);
+    if (j) {
+        j->worker = w;
+        j->run(j, l);
+        post(w, (Message){ .kind = MSG_JOB, .job = j });
+        return;
+    }
+    GBytes *key = g_async_queue_try_pop(w->keys);
+    if (key) {
+        gsize n;
+        const void *p = g_bytes_get_data(key, &n);
+        link_write(l, p, n);
+        g_bytes_unref(key);
+        g_usleep(3000);
+        link_touched(l);            /* the drive letters can change through anything typed */
+    }
+    if (link_poll(l))
+        link_touched(l);
+}
+
+static gpointer worker_main(gpointer data)
+{
+    Worker *w = data;
+    GError *e = NULL;
+    Link *l = link_open(w->port, on_text, w, &e);
+    if (!l) {
+        post(w, (Message){ .kind = MSG_LOST, .text = g_strdup(e->message) });
+        g_error_free(e);
+        return NULL;
+    }
+    g_mutex_lock(&w->lock);
+    w->link = l;
+    g_mutex_unlock(&w->lock);
+    post(w, (Message){ .kind = MSG_CONNECTED });
+    while (!g_atomic_int_get(&w->quit) && !link_dead(l))
+        worker_step(w, l);
+    if (link_dead(l))
+        post(w, (Message){ .kind = MSG_LOST, .text = g_strdup(link_dead(l)) });
+    g_mutex_lock(&w->lock);
+    w->link = NULL;
+    g_mutex_unlock(&w->lock);
+    link_close(l);
+    return NULL;
+}
+
+static void worker_cancel(Worker *w)
+{
+    g_mutex_lock(&w->lock);
+    if (w->link)
+        link_cancel(w->link, TRUE);
+    g_mutex_unlock(&w->lock);
+}
+
+static Worker *worker_start(const char *port)
+{
+    Worker *w = g_new0(Worker, 1);
+    w->number = ++app.worker_number;
+    w->port = g_strdup(port);
+    w->keys = g_async_queue_new_full((GDestroyNotify)g_bytes_unref);
+    w->jobs = g_async_queue_new_full((GDestroyNotify)job_free);
+    g_mutex_init(&w->lock);
+    w->thread = g_thread_new("serial", worker_main, w);
+    return w;
+}
+
+static void worker_stop(Worker *w)
+{
+    g_atomic_int_set(&w->quit, 1);
+    worker_cancel(w);
+    g_thread_join(w->thread);
+    g_async_queue_unref(w->keys);
+    g_async_queue_unref(w->jobs);
+    g_mutex_clear(&w->lock);
+    g_free(w->port);
+    g_free(w);
+}
+
+/* Every tooltip goes through here, so Config can turn them all off. */
+static gboolean tips_on = TRUE;
+
+static void set_tip(GtkWidget *w, const char *text)
+{
+    g_object_set_data_full(G_OBJECT(w), "tip", g_strdup(text), g_free);
+    gtk_widget_set_tooltip_text(w, tips_on ? text : NULL);
+}
+
+static void retip(GtkWidget *w)
+{
+    const char *text = g_object_get_data(G_OBJECT(w), "tip");
+    if (text)
+        gtk_widget_set_tooltip_text(w, tips_on ? text : NULL);
+    for (GtkWidget *c = gtk_widget_get_first_child(w); c; c = gtk_widget_get_next_sibling(c))
+        retip(c);
+}
+
+static void show_tips(gboolean on)
+{
+    tips_on = on;
+    GListModel *all = gtk_window_get_toplevels();
+    for (guint i = 0; i < g_list_model_get_n_items(all); i++) {
+        GtkWidget *w = g_list_model_get_item(all, i);
+        retip(w);
+        g_object_unref(w);
+    }
+}
+
+static GtkWidget *hbox(void) { return gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6); }
+static GtkWidget *vbox(void) { return gtk_box_new(GTK_ORIENTATION_VERTICAL, 6); }
+static void add(GtkWidget *box, GtkWidget *child) { gtk_box_append(GTK_BOX(box), child); }
+
+/* --- messages to the user ------------------------------------------------ */
+
+static void say(const char *text) { gtk_label_set_text(GTK_LABEL(app.status), text); }
+
+static void complain(const char *text)
+{
+    say(text);
+    GtkAlertDialog *d = gtk_alert_dialog_new("PIPLine");
+    gtk_alert_dialog_set_detail(d, text);
+    gtk_alert_dialog_show(d, app.window);
+    g_object_unref(d);
+}
+
+typedef struct {
+    GMainLoop *loop;
+    int answer;
+} Question;
+
+static void answered(GObject *dialog, GAsyncResult *result, gpointer user)
+{
+    Question *q = user;
+    q->answer = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(dialog), result, NULL);
+    g_main_loop_quit(q->loop);
+}
+
+enum { ANSWER_CANCEL, ANSWER_SKIP, ANSWER_YES };
+
+/* Ask about some files, and wait for the answer. */
+static int ask(const char *title, const char *text, GPtrArray *names, const char *yes)
+{
+    const char *buttons[] = { "Cancel", "Skip these", yes, NULL };
+    GString *detail = g_string_new(text);
+    g_string_append_c(detail, '\n');
+    for (guint i = 0; i < names->len && i < 15; i++)
+        g_string_append_printf(detail, "\n%s", (char *)names->pdata[i]);
+    if (names->len > 15)
+        g_string_append_printf(detail, "\nand %u more", names->len - 15);
+    GtkAlertDialog *d = gtk_alert_dialog_new("%s", title);
+    gtk_alert_dialog_set_detail(d, detail->str);
+    gtk_alert_dialog_set_buttons(d, buttons);
+    gtk_alert_dialog_set_cancel_button(d, ANSWER_CANCEL);
+    gtk_alert_dialog_set_default_button(d, ANSWER_CANCEL);
+    Question q = { g_main_loop_new(NULL, FALSE), ANSWER_CANCEL };
+    gtk_alert_dialog_choose(d, app.window, NULL, answered, &q);
+    g_main_loop_run(q.loop);
+    g_main_loop_unref(q.loop);
+    g_object_unref(d);
+    g_string_free(detail, TRUE);
+    return CLAMP(q.answer, ANSWER_CANCEL, ANSWER_YES);
+}
+
+/* --- what is chosen, and which buttons work ------------------------------ */
+
+static Drive *chosen_drive(void)
+{
+    guint i = gtk_drop_down_get_selected(app.drives);
+    return app.drive_list && i < app.drive_list->len ? app.drive_list->pdata[i] : NULL;
+}
+
+/* The chosen rows, without folders. Free with g_ptr_array_unref. */
+static GPtrArray *chosen(GtkMultiSelection *pick)
+{
+    GPtrArray *out = g_ptr_array_new_with_free_func(g_object_unref);
+    GtkBitset *set = gtk_selection_model_get_selection(GTK_SELECTION_MODEL(pick));
+    for (guint64 i = 0; i < gtk_bitset_get_size(set); i++) {
+        Row *r = g_list_model_get_item(G_LIST_MODEL(pick), gtk_bitset_get_nth(set, i));
+        if (r && !r->folder)
+            g_ptr_array_add(out, r);
+        else if (r)
+            g_object_unref(r);
+    }
+    gtk_bitset_unref(set);
+    return out;
+}
+
+/* How many rows are selected, folders included. */
+static guint picked_count(GtkMultiSelection *pick)
+{
+    GtkBitset *set = gtk_selection_model_get_selection(GTK_SELECTION_MODEL(pick));
+    guint n = gtk_bitset_get_size(set);
+    gtk_bitset_unref(set);
+    return n;
+}
+
+/* The one selected row, folder or not, or NULL. */
+static Row *picked_one(GtkMultiSelection *pick)
+{
+    GtkBitset *set = gtk_selection_model_get_selection(GTK_SELECTION_MODEL(pick));
+    Row *r = gtk_bitset_get_size(set) == 1
+                 ? g_list_model_get_item(G_LIST_MODEL(pick), gtk_bitset_get_nth(set, 0))
+                 : NULL;
+    gtk_bitset_unref(set);
+    return r;
+}
+
+static gboolean any_chosen(GtkMultiSelection *pick)
+{
+    GPtrArray *a = chosen(pick);
+    gboolean any = a->len > 0;
+    g_ptr_array_unref(a);
+    return any;
+}
+
+static void update_buttons(void)
+{
+    gboolean ready = app.connected && !app.busy;
+    Drive *d = chosen_drive();
+    gtk_widget_set_sensitive(GTK_WIDGET(app.ports), !app.worker);
+    gtk_button_set_label(GTK_BUTTON(app.connect), app.worker ? "Disconnect" : "Connect");
+    gtk_widget_set_sensitive(app.connect, !app.busy);
+    gtk_widget_set_sensitive(app.takeover, ready);
+    gtk_widget_set_sensitive(app.refresh, ready);
+    gtk_widget_set_sensitive(GTK_WIDGET(app.drives), ready);
+    gtk_widget_set_sensitive(app.send, ready && d && !drive_is_rom(d) && any_chosen(app.pc_pick));
+    gtk_widget_set_sensitive(app.get, ready && d && any_chosen(app.cpm_pick));
+    gtk_widget_set_visible(app.bar, app.busy);
+    gtk_widget_set_visible(app.cancel, app.busy);
+
+    /* Delete, Rename and View work on the list that was used last. */
+    guint n_pc = picked_count(app.pc_pick), n_cpm = picked_count(app.cpm_pick);
+    GPtrArray *files = chosen(app.cpm_side ? app.cpm_pick : app.pc_pick);
+    gboolean locked = FALSE;
+    for (guint i = 0; i < files->len; i++)
+        locked |= ((Row *)files->pdata[i])->read_only;
+    gboolean can_del, can_ren, can_view;
+    if (app.cpm_side) {
+        gboolean writable = ready && d && !drive_is_rom(d) && !locked;
+        can_del = writable && files->len;
+        can_ren = writable && files->len == 1 && n_cpm == 1;
+        can_view = ready && d && files->len == 1 && n_cpm == 1;
+        char *text = d ? g_strdup_printf("Selected on %c:", d->letter) : g_strdup("Selected on CP/M");
+        gtk_label_set_text(GTK_LABEL(app.side_label), text);
+        g_free(text);
+    } else {
+        can_del = files->len > 0;
+        can_ren = n_pc == 1;
+        can_view = files->len == 1 && n_pc == 1;
+        gtk_label_set_text(GTK_LABEL(app.side_label), "Selected on this PC");
+    }
+    g_ptr_array_unref(files);
+    gtk_widget_set_sensitive(app.del, can_del);
+    set_tip(app.del, app.cpm_side && locked
+        ? "A read only file is selected. CP/M will not erase or rename it."
+        : "PC files go to the Trash. CP/M files are erased for good. Key: Delete");
+    gtk_widget_set_sensitive(app.ren, can_ren);
+    gtk_widget_set_sensitive(app.view, can_view);
+    gtk_widget_set_sensitive(app.mkdir, !app.cpm_side);
+    GActionMap *m = G_ACTION_MAP(g_application_get_default());
+    static const char *const names[] = { "delete", "rename", "view", "newfolder", "copy" };
+    gboolean on[] = { can_del, can_ren, can_view, !app.cpm_side,
+                      app.cpm_side ? gtk_widget_get_sensitive(app.get)
+                                   : gtk_widget_get_sensitive(app.send) };
+    for (int i = 0; i < 5; i++)
+        g_simple_action_set_enabled(G_SIMPLE_ACTION(g_action_map_lookup_action(m, names[i])), on[i]);
+    g_simple_action_set_enabled(G_SIMPLE_ACTION(g_action_map_lookup_action(m, "connect")),
+                                !app.worker && !app.busy);
+    g_simple_action_set_enabled(G_SIMPLE_ACTION(g_action_map_lookup_action(m, "disconnect")),
+                                app.worker && !app.busy);
+}
+
+/* --- the PC folder ------------------------------------------------------- */
+
+static void load_folder(void)
+{
+    GDir *dir = g_dir_open(app.folder, 0, NULL);
+    GPtrArray *rows = g_ptr_array_new_with_free_func(g_object_unref);
+    for (const char *name; dir && (name = g_dir_read_name(dir));) {
+        if (*name == '.')
+            continue;
+        char *path = g_build_filename(app.folder, name, NULL);
+        struct stat st;
+        if (stat(path, &st) == 0 && (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode))) {
+            Row *r = g_object_new(ROW_TYPE, NULL);
+            r->name = g_filename_display_name(name);
+            r->path = g_steal_pointer(&path);
+            r->folder = S_ISDIR(st.st_mode);
+            r->size = st.st_size;
+            r->time = st.st_mtime;
+            g_ptr_array_add(rows, r);
+        }
+        g_free(path);
+    }
+    if (dir)
+        g_dir_close(dir);
+
+    /* Keep what was chosen, when a folder is only read again. */
+    GHashTable *keep = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    GPtrArray *old = chosen(app.pc_pick);
+    for (guint i = 0; i < old->len; i++)
+        g_hash_table_add(keep, g_strdup(((Row *)old->pdata[i])->path));
+    g_ptr_array_unref(old);
+    g_list_store_splice(app.pc_files, 0, g_list_model_get_n_items(G_LIST_MODEL(app.pc_files)),
+                        rows->pdata, rows->len);
+    for (guint i = 0; g_hash_table_size(keep) && i < rows->len; i++) {
+        Row *r = g_list_model_get_item(G_LIST_MODEL(app.pc_pick), i);
+        if (g_hash_table_contains(keep, r->path))
+            gtk_selection_model_select_item(GTK_SELECTION_MODEL(app.pc_pick), i, FALSE);
+        g_object_unref(r);
+    }
+    g_hash_table_unref(keep);
+    g_ptr_array_unref(rows);
+    update_buttons();
+}
+
+static gboolean reload_now(gpointer user)
+{
+    (void)user;
+    app.reload_timer = 0;
+    load_folder();
+    return G_SOURCE_REMOVE;
+}
+
+static void folder_changed(void)
+{
+    if (!app.reload_timer)
+        app.reload_timer = g_timeout_add(300, reload_now, NULL);
+}
+
+static void set_folder(const char *path)
+{
+    char *full = *path == '~' && (!path[1] || path[1] == '/')
+                     ? g_build_filename(g_get_home_dir(), path + 1, NULL)
+                     : g_canonicalize_filename(path, app.folder ? app.folder : "/");
+    if (g_file_test(full, G_FILE_TEST_IS_DIR)) {
+        g_free(app.folder);
+        app.folder = g_steal_pointer(&full);
+    } else if (!app.folder) {
+        app.folder = g_strdup(g_get_home_dir());
+    }
+    g_free(full);
+    gtk_editable_set_text(GTK_EDITABLE(app.path), app.folder);
+    g_clear_object(&app.watch);
+    GFile *f = g_file_new_for_path(app.folder);
+    app.watch = g_file_monitor_directory(f, G_FILE_MONITOR_NONE, NULL, NULL);
+    g_object_unref(f);
+    if (app.watch)
+        g_signal_connect(app.watch, "changed", G_CALLBACK(folder_changed), NULL);
+    gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(app.pc_pick));
+    load_folder();
+}
+
+static void path_entered(void)
+{
+    char *text = g_strdup(gtk_editable_get_text(GTK_EDITABLE(app.path)));
+    set_folder(text);
+    g_free(text);
+}
+
+static void go_up(void)
+{
+    char *up = g_path_get_dirname(app.folder);
+    set_folder(up);
+    g_free(up);
+}
+
+static void browsed(GObject *dialog, GAsyncResult *result, gpointer user)
+{
+    (void)user;
+    GFile *f = gtk_file_dialog_select_folder_finish(GTK_FILE_DIALOG(dialog), result, NULL);
+    char *path = f ? g_file_get_path(f) : NULL;
+    if (path)
+        set_folder(path);
+    g_free(path);
+    g_clear_object(&f);
+}
+
+static void browse(void)
+{
+    GtkFileDialog *d = gtk_file_dialog_new();
+    GFile *f = g_file_new_for_path(app.folder);
+    gtk_file_dialog_set_title(d, "Choose a folder");
+    gtk_file_dialog_set_initial_folder(d, f);
+    gtk_file_dialog_select_folder(d, app.window, NULL, browsed, NULL);
+    g_object_unref(f);
+    g_object_unref(d);
+}
+
+static void pc_opened(GtkColumnView *view, guint position, gpointer user)
+{
+    (void)view, (void)user;
+    Row *r = g_list_model_get_item(G_LIST_MODEL(app.pc_pick), position);
+    if (r && r->folder)
+        set_folder(r->path);
+    g_clear_object(&r);
+}
+
+/* --- jobs: reading drives and files -------------------------------------- */
+
+static void start(const char *message, Job *j)
+{
+    app.busy = TRUE;
+    say(message);
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app.bar), 0);
+    update_buttons();
+    g_async_queue_push(app.worker->jobs, j);
+}
+
+static void clear_drives(void)
+{
+    app.filling = TRUE;
+    gtk_drop_down_set_model(app.drives, NULL);
+    app.filling = FALSE;
+    g_clear_pointer(&app.drive_list, g_ptr_array_unref);
+    g_list_store_remove_all(app.cpm_files);
+}
+
+static void show_files(GPtrArray *files, const char *message)
+{
+    Drive *d = chosen_drive();
+    g_free(app.drive_letter);
+    app.drive_letter = g_strdup_printf("%c", d->letter);
+    g_list_store_remove_all(app.cpm_files);
+    for (guint i = 0; i < files->len; i++) {
+        CpmFile *f = files->pdata[i];
+        Row *r = g_object_new(ROW_TYPE, NULL);
+        r->name = g_strdup(f->name);
+        r->size = (gint64)f->records * 128;
+        r->read_only = f->read_only;
+        r->notes = g_strdup(f->read_only && f->system ? "read only, system"
+                            : f->read_only            ? "read only"
+                            : f->system               ? "system"
+                                                      : "");
+        g_list_store_append(app.cpm_files, r);
+        g_object_unref(r);
+    }
+    char *text = g_strdup_printf("%s%s%u file%s on %c:", message ? message : "",
+                                 message ? "  " : "", files->len, files->len == 1 ? "" : "s",
+                                 d->letter);
+    say(text);
+    g_free(text);
+    update_buttons();
+}
+
+static void run_read_drives(Job *j, Link *l)
+{
+    j->drives = link_read_drives(l, &j->error);
+    if (!j->drives)
+        return;
+    Drive *d = j->drives->pdata[0];
+    for (guint i = 0; i < j->drives->len; i++)
+        if (((Drive *)j->drives->pdata[i])->letter == j->want)
+            d = j->drives->pdata[i];
+    j->drive = drive_copy(d);
+    j->files = link_list_files(l, d, &j->error);
+}
+
+static void done_read_drives(Job *j)
+{
+    if (j->error) {
+        /* On connect, the machine could be off or in a program. Just say so. */
+        if (j->quiet)
+            say(j->error->message);
+        else
+            complain(j->error->message);
+        return;
+    }
+    GtkStringList *names = gtk_string_list_new(NULL);
+    guint at = 0;
+    for (guint i = 0; i < j->drives->len; i++) {
+        Drive *d = j->drives->pdata[i];
+        gtk_string_list_take(names, drive_label(d));
+        if (d->letter == j->drive->letter)
+            at = i;
+    }
+    app.filling = TRUE;
+    g_clear_pointer(&app.drive_list, g_ptr_array_unref);
+    app.drive_list = g_steal_pointer(&j->drives);
+    gtk_drop_down_set_model(app.drives, G_LIST_MODEL(names));
+    gtk_drop_down_set_selected(app.drives, at);
+    app.filling = FALSE;
+    g_object_unref(names);
+    show_files(j->files, NULL);
+}
+
+static void read_drives(gboolean quiet)
+{
+    Job *j = job_new(run_read_drives, done_read_drives);
+    Drive *d = chosen_drive();
+    j->want = d ? d->letter : app.drive_letter ? *app.drive_letter : 0;
+    j->quiet = quiet;
+    start("Reading the drives", j);
+}
+
+static void refresh_clicked(void) { read_drives(FALSE); }
+
+static void run_list(Job *j, Link *l) { j->files = link_list_files(l, j->drive, &j->error); }
+
+static void done_list(Job *j)
+{
+    if (j->error)
+        complain(j->error->message);
+    else
+        show_files(j->files, NULL);
+}
+
+static void drive_chosen(void)
+{
+    Drive *d = chosen_drive();
+    if (app.filling || !d || !app.worker || app.busy)
+        return;
+    g_list_store_remove_all(app.cpm_files);
+    Job *j = job_new(run_list, done_list);
+    j->drive = drive_copy(d);
+    char *text = g_strdup_printf("Reading %c:", d->letter);
+    start(text, j);
+    g_free(text);
+}
+
+/* --- jobs: copying ------------------------------------------------------- */
+
+/* Write beside the old file and swap, so a failure leaves the old one. */
+static gboolean save(const char *path, GBytes *data, GError **error)
+{
+    gsize n;
+    const char *p = g_bytes_get_data(data, &n);
+    struct stat st;
+    int mode = stat(path, &st) == 0 ? (int)(st.st_mode & 07777) : 0644;   /* keep the old one's */
+    return g_file_set_contents_full(path, p ? p : "", n, G_FILE_SET_CONTENTS_CONSISTENT, mode,
+                                    error);
+}
+
+/* Note an error. FALSE if the rest of the files must not be tried. */
+static gboolean note_error(Job *j, Link *l, const char *name, GError *e)
+{
+    gboolean more = FALSE;
+    if (g_error_matches(e, LINK_ERROR, LINK_CANCELLED)) {
+        j->cancelled = TRUE;
+    } else {
+        g_string_append_printf(j->bad, "\n%s: %s", name, e->message);
+        more = !link_dead(l) && link_at_prompt(l);
+    }
+    g_error_free(e);
+    return more;
+}
+
+static void label_item(Job *j, guint i, const char *format, const char *name)
+{
+    char *what = g_strdup_printf("%s %s", name, format);
+    g_free(j->label);
+    j->label = g_strdup_printf("Copying %s  (%u of %u)", what, i + 1, j->items->len);
+    g_free(what);
+    on_progress(0, 1, j);
+}
+
+static void run_send(Job *j, Link *l)
+{
+    char where[] = "to X:";
+    where[3] = j->drive->letter;
+    GPtrArray *sent = g_ptr_array_new();
+    for (guint i = 0; i < j->items->len; i++) {
+        Item *it = j->items->pdata[i];
+        GError *e = NULL;
+        char *text;
+        gsize n;
+        label_item(j, i, where, it->name);
+        GBytes *data = NULL;
+        if (g_file_get_contents(it->path, &text, &n, &e)) {
+            data = g_bytes_new_take(text, n);
+            if (j->convert) {
+                GBytes *cpm = link_to_cpm_text(data);
+                g_bytes_unref(data);
+                data = cpm;
+            }
+        }
+        gboolean ok = data && (i || link_check_drive(l, j->drive, &e)) &&
+                      link_send(l, j->drive, it->name, data, it->replace, on_progress, j, &e);
+        if (data) {
+            it->records = (g_bytes_get_size(data) + 127) / 128;
+            g_bytes_unref(data);
+        }
+        if (ok)
+            g_ptr_array_add(sent, it);
+        else if (!note_error(j, l, it->name, e))
+            break;
+    }
+    link_cancel(l, FALSE);
+    GError *e = NULL;
+    j->files = link_list_files(l, j->drive, &e);
+    if (!j->files) {
+        /* The files went, but their sizes cannot be checked. Say so, and keep the count. */
+        j->good = sent->len;
+        g_string_append_printf(j->bad, "\nCould not read %c: afterwards, so the sizes were not "
+                                       "checked: %s", j->drive->letter, e->message);
+        g_clear_error(&e);
+    }
+    for (guint i = 0; j->files && i < sent->len; i++) {
+        Item *it = sent->pdata[i];
+        int records = -1;
+        for (guint k = 0; k < j->files->len; k++) {
+            CpmFile *f = j->files->pdata[k];
+            if (!strcmp(f->name, it->name))
+                records = f->records;
+        }
+        if (records == it->records)
+            j->good++;
+        else
+            g_string_append_printf(j->bad, "\n%s: the size on %c: is wrong. Copy it again.",
+                                   it->name, j->drive->letter);
+    }
+    g_ptr_array_unref(sent);
+}
+
+static void run_receive(Job *j, Link *l)
+{
+    for (guint i = 0; i < j->items->len; i++) {
+        Item *it = j->items->pdata[i];
+        GError *e = NULL;
+        label_item(j, i, "to this PC", it->name);
+        GBytes *data = NULL;
+        if (i || link_check_drive(l, j->drive, &e))
+            data = link_receive(l, j->drive, it->name, on_progress, j, &e);
+        if (data && j->convert) {
+            GBytes *text = link_from_cpm_text(data);
+            g_bytes_unref(data);
+            data = text;
+        }
+        gboolean ok = data && save(it->path, data, &e);
+        if (data)
+            g_bytes_unref(data);
+        if (ok)
+            j->good++;
+        else if (!note_error(j, l, it->name, e))
+            break;
+    }
+    link_cancel(l, FALSE);
+}
+
+static void done_copy(Job *j)
+{
+    if (j->error) {
+        complain(j->error->message);
+        return;
+    }
+    char where[] = "to X:";
+    where[3] = j->drive->letter;
+    char *text = g_strdup_printf("%sCopied %d file%s %s.", j->cancelled ? "Cancelled. " : "",
+                                 j->good, j->good == 1 ? "" : "s", j->files ? where : "to this PC");
+    if (j->files)
+        show_files(j->files, text);
+    else
+        say(text);
+    if (j->bad->len) {
+        char *all = g_strdup_printf("%s\n%s", text, j->bad->str);
+        complain(all);
+        g_free(all);
+    }
+    g_free(text);
+    folder_changed();
+}
+
+static Row *cpm_file(const char *name)
+{
+    GListModel *m = G_LIST_MODEL(app.cpm_files);
+    for (guint i = 0; i < g_list_model_get_n_items(m); i++) {
+        Row *r = g_list_model_get_item(m, i);
+        g_object_unref(r);              /* the list still holds it */
+        if (!strcmp(r->name, name))
+            return r;
+    }
+    return NULL;
+}
+
+static void drop_items(GPtrArray *items, GHashTable *which)
+{
+    for (guint i = items->len; i-- > 0;)
+        if (g_hash_table_contains(which, items->pdata[i]))
+            g_ptr_array_remove_index(items, i);
+}
+
+/* If there are names, ask about them. FALSE if the answer is cancel. */
+static gboolean settle(const char *title, const char *text, GPtrArray *names, const char *yes,
+                       GPtrArray *items, GHashTable *which)
+{
+    int answer = names->len ? ask(title, text, names, yes) : ANSWER_YES;
+    if (answer == ANSWER_SKIP)
+        drop_items(items, which);
+    g_ptr_array_unref(names);
+    g_hash_table_unref(which);
+    return answer != ANSWER_CANCEL;
+}
+
+/* Start the copy, if there is something to copy and the machine is still there. */
+static void start_copy(Job *j)
+{
+    if (j->items->len && app.worker && app.connected && !app.busy)
+        start("Copying", j);
+    else
+        job_free(j);
+}
+
+static Job *copy_job(void (*run)(Job *, Link *))
+{
+    Job *j = job_new(run, done_copy);
+    j->drive = drive_copy(chosen_drive());
+    j->convert = gtk_check_button_get_active(GTK_CHECK_BUTTON(app.convert));
+    j->items = g_ptr_array_new_with_free_func((GDestroyNotify)item_free);
+    return j;
+}
+
+static void copy_to_cpm(void)
+{
+    GPtrArray *rows = chosen(app.pc_pick);
+    Job *j = copy_job(run_send);
+    GHashTable *taken = g_hash_table_new(g_str_hash, g_str_equal);
+    GHashTable *new_names = g_hash_table_new(NULL, NULL), *clashes = g_hash_table_new(NULL, NULL);
+    GPtrArray *new_text = g_ptr_array_new_with_free_func(g_free);
+    GPtrArray *clash_text = g_ptr_array_new_with_free_func(g_free);
+    GString *locked = g_string_new(NULL);
+
+    for (guint i = 0; i < rows->len; i++) {
+        Row *r = rows->pdata[i];
+        Item *it = g_new0(Item, 1);
+        char *base = g_path_get_basename(r->path), *upper = g_ascii_strup(base, -1);
+        it->path = g_strdup(r->path);
+        it->name = link_cpm_name(base, taken);
+        g_hash_table_add(taken, it->name);
+        g_ptr_array_add(j->items, it);
+        if (strcmp(upper, it->name)) {
+            g_hash_table_add(new_names, it);
+            g_ptr_array_add(new_text, g_strdup_printf("%s  →  %s", r->name, it->name));
+        }
+        Row *there = cpm_file(it->name);
+        it->replace = there != NULL;
+        if (there && there->read_only)
+            g_string_append_printf(locked, "\n%s", it->name);
+        g_free(base);
+        g_free(upper);
+    }
+    g_ptr_array_unref(rows);
+    g_hash_table_unref(taken);
+
+    gboolean go = FALSE;
+    if (locked->len) {
+        char *text = g_strdup_printf("These files on %c: are read only, so they cannot be "
+                                     "replaced:%s", j->drive->letter, locked->str);
+        complain(text);
+        g_free(text);
+        g_ptr_array_unref(new_text);
+        g_hash_table_unref(new_names);
+    } else {
+        go = settle("New names", "These names do not fit CP/M. They will be changed to:",
+                    new_text, "Use these names", j->items, new_names);
+    }
+    g_string_free(locked, TRUE);
+    if (go) {
+        for (guint i = 0; i < j->items->len; i++) {
+            Item *it = j->items->pdata[i];
+            if (it->replace) {
+                g_hash_table_add(clashes, it);
+                g_ptr_array_add(clash_text, g_strdup(it->name));
+            }
+        }
+        char *text = g_strdup_printf("These files are already on %c:. Replace them?",
+                                     j->drive->letter);
+        go = settle("Replace files", text, clash_text, "Replace", j->items, clashes);
+        g_free(text);
+    } else {
+        g_ptr_array_unref(clash_text);
+        g_hash_table_unref(clashes);
+    }
+    if (go)
+        start_copy(j);
+    else
+        job_free(j);
+}
+
+static void copy_to_pc(void)
+{
+    GPtrArray *rows = chosen(app.cpm_pick);
+    Job *j = copy_job(run_receive);
+    GHashTable *clashes = g_hash_table_new(NULL, NULL);
+    GPtrArray *clash_text = g_ptr_array_new_with_free_func(g_free);
+    for (guint i = 0; i < rows->len; i++) {
+        Item *it = g_new0(Item, 1);
+        it->name = g_strdup(((Row *)rows->pdata[i])->name);
+        char *pc_name = g_strdelimit(g_strdup(it->name), "/", '-');
+        it->path = g_build_filename(app.folder, pc_name, NULL);
+        g_free(pc_name);
+        g_ptr_array_add(j->items, it);
+        if (g_file_test(it->path, G_FILE_TEST_EXISTS)) {
+            g_hash_table_add(clashes, it);
+            g_ptr_array_add(clash_text, g_strdup(it->name));
+        }
+    }
+    g_ptr_array_unref(rows);
+    if (settle("Replace files", "These files are already in the folder on this PC. Replace them?",
+               clash_text, "Replace", j->items, clashes))
+        start_copy(j);
+    else
+        job_free(j);
+}
+
+/* --- delete, rename, view, new folder ------------------------------------ */
+
+/* Ask a yes or no question about some files, and wait. TRUE for yes. */
+static gboolean confirm(const char *title, const char *text, GPtrArray *names, const char *yes)
+{
+    const char *buttons[] = { "Cancel", yes, NULL };
+    GString *detail = g_string_new(text);
+    if (names) {
+        g_string_append_c(detail, '\n');
+        for (guint i = 0; i < names->len && i < 15; i++)
+            g_string_append_printf(detail, "\n%s", ((Row *)names->pdata[i])->name);
+        if (names->len > 15)
+            g_string_append_printf(detail, "\nand %u more", names->len - 15);
+    }
+    GtkAlertDialog *d = gtk_alert_dialog_new("%s", title);
+    gtk_alert_dialog_set_detail(d, detail->str);
+    gtk_alert_dialog_set_buttons(d, buttons);
+    gtk_alert_dialog_set_cancel_button(d, 0);
+    gtk_alert_dialog_set_default_button(d, 0);
+    Question q = { g_main_loop_new(NULL, FALSE), 0 };
+    gtk_alert_dialog_choose(d, app.window, NULL, answered, &q);
+    g_main_loop_run(q.loop);
+    g_main_loop_unref(q.loop);
+    g_object_unref(d);
+    g_string_free(detail, TRUE);
+    return q.answer == 1;
+}
+
+typedef struct {
+    GMainLoop *loop;
+    GtkWidget *entry;
+    char *answer;
+} NameQuestion;
+
+static void name_ok(NameQuestion *q)
+{
+    const char *text = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(q->entry))));
+    q->answer = *text ? (char *)text : (g_free((char *)text), NULL);
+    gtk_window_close(GTK_WINDOW(gtk_widget_get_root(q->entry)));
+}
+
+static void name_closed(NameQuestion *q) { g_main_loop_quit(q->loop); }
+
+/* Ask for a name, and wait. NULL if cancelled. Free the answer with g_free. */
+static char *ask_name(const char *title, const char *text, const char *start, const char *ok)
+{
+    NameQuestion q = { g_main_loop_new(NULL, FALSE), gtk_entry_new(), NULL };
+    GtkWidget *win = gtk_window_new(), *box = vbox(), *buttons = hbox(), *gap = hbox();
+    gtk_window_set_title(GTK_WINDOW(win), title);
+    gtk_window_set_transient_for(GTK_WINDOW(win), app.window);
+    gtk_window_set_modal(GTK_WINDOW(win), TRUE);
+    gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
+    gtk_window_set_default_size(GTK_WINDOW(win), 380, -1);
+    gtk_box_set_spacing(GTK_BOX(box), 12);
+    gtk_widget_set_margin_start(box, 18);
+    gtk_widget_set_margin_end(box, 18);
+    gtk_widget_set_margin_top(box, 18);
+    gtk_widget_set_margin_bottom(box, 18);
+    GtkWidget *label = gtk_label_new(text);
+    gtk_label_set_xalign(GTK_LABEL(label), 0);
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_editable_set_text(GTK_EDITABLE(q.entry), start);
+    g_signal_connect_swapped(q.entry, "activate", G_CALLBACK(name_ok), &q);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel"), *yes = gtk_button_new_with_label(ok);
+    gtk_widget_add_css_class(yes, "suggested-action");
+    g_signal_connect_swapped(cancel, "clicked", G_CALLBACK(gtk_window_close), win);
+    g_signal_connect_swapped(yes, "clicked", G_CALLBACK(name_ok), &q);
+    gtk_widget_set_hexpand(gap, TRUE);
+    add(buttons, gap);
+    add(buttons, cancel);
+    add(buttons, yes);
+    add(box, label);
+    add(box, q.entry);
+    add(box, buttons);
+    gtk_window_set_child(GTK_WINDOW(win), box);
+    g_signal_connect_swapped(win, "destroy", G_CALLBACK(name_closed), &q);
+    gtk_window_present(GTK_WINDOW(win));
+    /* Select the name without the extension, the way file managers do. */
+    const char *dot = strrchr(start, '.');
+    gtk_widget_grab_focus(q.entry);
+    gtk_editable_select_region(GTK_EDITABLE(q.entry), 0,
+                               dot && dot != start ? (int)g_utf8_pointer_to_offset(start, dot) : -1);
+    g_main_loop_run(q.loop);
+    g_main_loop_unref(q.loop);
+    return q.answer;
+}
+
+/* Text as it would show on the machine, or a hex dump for a program. */
+static char *viewable(GBytes *bytes, gboolean from_cpm, gboolean *as_hex)
+{
+    gsize n;
+    const guint8 *p = g_bytes_get_data(bytes, &n);
+    if (from_cpm)
+        for (gsize i = 0; i < n; i++)
+            if (p[i] == 0x1a) {         /* CP/M marks the end of text with Ctrl-Z */
+                n = i;
+                break;
+            }
+    gsize odd = 0, look = MIN(n, 4096);
+    for (gsize i = 0; i < look; i++)
+        odd += p[i] < 0x20 && !strchr("\t\r\n\f\x1b", p[i]);
+    *as_hex = look && odd * 20 > look;
+    GString *out = g_string_new(NULL);
+    if (*as_hex) {
+        for (gsize i = 0; i < n; i += 16) {
+            g_string_append_printf(out, "%06zx  ", i);
+            for (gsize k = 0; k < 16; k++)
+                g_string_append_printf(out, i + k < n ? "%02x " : "   ", i + k < n ? p[i + k] : 0);
+            g_string_append(out, " ");
+            for (gsize k = 0; k < 16 && i + k < n; k++)
+                g_string_append_c(out, p[i + k] >= 0x20 && p[i + k] < 0x7f ? p[i + k] : '.');
+            g_string_append_c(out, '\n');
+        }
+        return g_string_free(out, FALSE);
+    }
+    for (gsize i = 0; i < n; i++)
+        if (p[i] != '\r')
+            g_string_append_c(out, p[i]);
+    if (g_utf8_validate(out->str, out->len, NULL))
+        return g_string_free(out, FALSE);
+    /* The machine uses the PC character set. */
+    char *text = g_convert(out->str, out->len, "UTF-8", "CP437", NULL, NULL, NULL);
+    if (!text)
+        text = g_convert(out->str, out->len, "UTF-8", "ISO-8859-1", NULL, NULL, NULL);
+    g_string_free(out, TRUE);
+    return text;
+}
+
+static void show_text(const char *title, GBytes *bytes, gboolean from_cpm)
+{
+    gboolean hex;
+    char *text = viewable(bytes, from_cpm, &hex);
+    GtkWidget *win = gtk_window_new(), *roll = gtk_scrolled_window_new(), *tv = gtk_text_view_new();
+    char *heading = g_strdup_printf("%s%s", title, hex ? "  (not text, shown in hex)" : "");
+    gtk_window_set_title(GTK_WINDOW(win), heading);
+    gtk_window_set_transient_for(GTK_WINDOW(win), app.window);
+    gtk_window_set_default_size(GTK_WINDOW(win), hex ? 640 : 760, 700);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(tv), TRUE);
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(tv), FALSE);
+    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(tv), 8);
+    gtk_text_view_set_top_margin(GTK_TEXT_VIEW(tv), 6);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(tv)), text ? text : "", -1);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(roll), tv);
+    gtk_window_set_child(GTK_WINDOW(win), roll);
+    gtk_window_present(GTK_WINDOW(win));
+    g_free(heading);
+    g_free(text);
+}
+
+/* --- on the PC --- */
+
+static void pc_delete(void)
+{
+    GPtrArray *rows = chosen(app.pc_pick);
+    if (!rows->len || !confirm("Move to Trash", "Move these files to the Trash?", rows,
+                               "Move to Trash")) {
+        g_ptr_array_unref(rows);
+        return;
+    }
+    GString *bad = g_string_new(NULL);
+    GPtrArray *no_trash = g_ptr_array_new_with_free_func(g_object_unref);
+    int good = 0;
+    for (guint i = 0; i < rows->len; i++) {
+        Row *r = rows->pdata[i];
+        GFile *f = g_file_new_for_path(r->path);
+        GError *e = NULL;
+        if (g_file_trash(f, NULL, &e))
+            good++;
+        else if (g_error_matches(e, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED))
+            g_ptr_array_add(no_trash, g_object_ref(r));
+        else
+            g_string_append_printf(bad, "\n%s: %s", r->name, e->message);
+        g_clear_error(&e);
+        g_object_unref(f);
+    }
+    /* Some drives, network drives most of all, have no Trash. */
+    if (no_trash->len &&
+        confirm("No Trash here", "This folder has no Trash. Delete these files for good? "
+                                 "They cannot be got back.", no_trash, "Delete"))
+        for (guint i = 0; i < no_trash->len; i++) {
+            Row *r = no_trash->pdata[i];
+            if (g_unlink(r->path) == 0)
+                good++;
+            else
+                g_string_append_printf(bad, "\n%s: %s", r->name, g_strerror(errno));
+        }
+    char *text = g_strdup_printf("Removed %d file%s from this PC.", good, good == 1 ? "" : "s");
+    say(text);
+    if (bad->len) {
+        char *all = g_strdup_printf("%s\n%s", text, bad->str);
+        complain(all);
+        g_free(all);
+    }
+    g_free(text);
+    g_string_free(bad, TRUE);
+    g_ptr_array_unref(no_trash);
+    g_ptr_array_unref(rows);
+    folder_changed();
+}
+
+static void pc_rename(void)
+{
+    Row *r = picked_one(app.pc_pick);
+    if (!r)
+        return;
+    char *text = g_strdup_printf("New name for %s:", r->name);
+    char *name = ask_name("Rename", text, r->name, "Rename");
+    if (name && strcmp(name, r->name)) {
+        GError *e = NULL;
+        GFile *f = g_file_new_for_path(r->path);
+        GFile *done = strchr(name, '/') ? NULL : g_file_set_display_name(f, name, NULL, &e);
+        if (done)
+            say("Renamed.");
+        else
+            complain(e ? e->message : "A name cannot have / in it.");
+        g_clear_error(&e);
+        g_clear_object(&done);
+        g_object_unref(f);
+        folder_changed();
+    }
+    g_free(name);
+    g_free(text);
+    g_object_unref(r);
+}
+
+static void pc_new_folder(void)
+{
+    char *name = ask_name("New folder", "Name for the new folder:", "New folder", "Make it");
+    if (name) {
+        char *path = g_build_filename(app.folder, name, NULL);
+        if (strchr(name, '/'))
+            complain("A name cannot have / in it.");
+        else if (g_mkdir(path, 0755) != 0) {
+            char *text = g_strdup_printf("%s: %s", name, g_strerror(errno));
+            complain(text);
+            g_free(text);
+        } else
+            folder_changed();
+        g_free(path);
+    }
+    g_free(name);
+}
+
+static void pc_view(void)
+{
+    GPtrArray *rows = chosen(app.pc_pick);
+    if (rows->len == 1) {
+        Row *r = rows->pdata[0];
+        GError *e = NULL;
+        GMappedFile *m = g_mapped_file_new(r->path, FALSE, &e);
+        if (m) {
+            GBytes *b = g_mapped_file_get_bytes(m);
+            show_text(r->name, b, FALSE);
+            g_bytes_unref(b);
+            g_mapped_file_unref(m);
+        } else {
+            complain(e->message);
+            g_error_free(e);
+        }
+    }
+    g_ptr_array_unref(rows);
+}
+
+/* --- on CP/M --- */
+
+static void run_erase(Job *j, Link *l)
+{
+    for (guint i = 0; i < j->items->len; i++) {
+        Item *it = j->items->pdata[i];
+        GError *e = NULL;
+        if ((i || link_check_drive(l, j->drive, &e)) && link_erase(l, j->drive, it->name, &e))
+            j->good++;
+        else if (!note_error(j, l, it->name, e))
+            break;
+    }
+    link_cancel(l, FALSE);
+    j->files = link_list_files(l, j->drive, &j->error);
+}
+
+static void done_erase(Job *j)
+{
+    char *text = g_strdup_printf("%sErased %d file%s.", j->cancelled ? "Cancelled. " : "",
+                                 j->good, j->good == 1 ? "" : "s");
+    if (j->files)
+        show_files(j->files, text);
+    if (j->bad->len || j->error) {
+        char *all = g_strdup_printf("%s\n%s", text, j->bad->len ? j->bad->str : j->error->message);
+        complain(all);
+        g_free(all);
+    }
+    g_free(text);
+}
+
+static Job *cpm_job(void (*run)(Job *, Link *), void (*done)(Job *))
+{
+    Job *j = job_new(run, done);
+    j->drive = drive_copy(chosen_drive());
+    j->items = g_ptr_array_new_with_free_func((GDestroyNotify)item_free);
+    return j;
+}
+
+static void cpm_delete(void)
+{
+    GPtrArray *rows = chosen(app.cpm_pick);
+    Drive *d = chosen_drive();
+    char *text = d ? g_strdup_printf("Erase these files from %c:? CP/M has no Trash, so they "
+                                     "cannot be got back.", d->letter) : NULL;
+    gboolean locked = FALSE;
+    for (guint i = 0; i < rows->len; i++)
+        locked |= ((Row *)rows->pdata[i])->read_only;
+    if (locked)
+        complain("A read only file is selected. CP/M will not erase it.");
+    else if (rows->len && text && confirm("Erase files", text, rows, "Erase")) {
+        Job *j = cpm_job(run_erase, done_erase);
+        for (guint i = 0; i < rows->len; i++) {
+            Item *it = g_new0(Item, 1);
+            it->name = g_strdup(((Row *)rows->pdata[i])->name);
+            g_ptr_array_add(j->items, it);
+        }
+        if (app.worker && app.connected && !app.busy)
+            start("Erasing", j);
+        else
+            job_free(j);
+    }
+    g_free(text);
+    g_ptr_array_unref(rows);
+}
+
+static void run_rename(Job *j, Link *l)
+{
+    if (link_check_drive(l, j->drive, &j->error))
+        link_rename(l, j->drive, j->folder, j->to, &j->error);
+    GError *e = NULL;
+    j->files = link_list_files(l, j->drive, &e);
+    if (e && !j->error)
+        j->error = g_steal_pointer(&e);
+    g_clear_error(&e);
+}
+
+static void done_rename(Job *j)
+{
+    char *text = g_strdup_printf("Renamed %s to %s.", j->folder, j->to);
+    if (j->files)
+        show_files(j->files, j->error ? NULL : text);
+    if (j->error)
+        complain(j->error->message);
+    g_free(text);
+}
+
+static void cpm_rename(void)
+{
+    Row *r = picked_one(app.cpm_pick);
+    if (!r)
+        return;
+    char *text = g_strdup_printf("New name for %s. Up to 8 letters, a dot, and up to 3 more:",
+                                 r->name);
+    char *name = ask_name("Rename", text, r->name, "Rename");
+    char *upper = name ? g_ascii_strup(name, -1) : NULL;
+    GHashTable *taken = g_hash_table_new(g_str_hash, g_str_equal);
+    char *fit = upper ? link_cpm_name(upper, taken) : NULL;
+    g_hash_table_unref(taken);
+    if (!upper || !strcmp(upper, r->name)) {
+        /* nothing to do */
+    } else if (strcmp(fit, upper)) {
+        char *why = g_strdup_printf("%s is not a CP/M name. %s would be.", upper, fit);
+        complain(why);
+        g_free(why);
+    } else if (cpm_file(upper)) {
+        char *why = g_strdup_printf("There is already a %s on this drive.", upper);
+        complain(why);
+        g_free(why);
+    } else {
+        Job *j = cpm_job(run_rename, done_rename);
+        j->folder = g_strdup(r->name);  /* the old name */
+        j->to = g_strdup(upper);
+        if (app.worker && app.connected && !app.busy)
+            start("Renaming", j);
+        else
+            job_free(j);
+    }
+    g_free(fit);
+    g_free(upper);
+    g_free(name);
+    g_free(text);
+    g_object_unref(r);
+}
+
+static void run_view(Job *j, Link *l)
+{
+    if (link_check_drive(l, j->drive, &j->error))
+        j->data = link_receive(l, j->drive, j->to, on_progress, j, &j->error);
+    link_cancel(l, FALSE);
+}
+
+static void done_view(Job *j)
+{
+    if (j->error && g_error_matches(j->error, LINK_ERROR, LINK_CANCELLED)) {
+        say("Cancelled.");
+        return;
+    }
+    if (j->error) {
+        complain(j->error->message);
+        return;
+    }
+    char *title = g_strdup_printf("%c:%s", j->drive->letter, j->to);
+    say("Ready.");
+    show_text(title, j->data, TRUE);
+    g_free(title);
+}
+
+static void cpm_view(void)
+{
+    GPtrArray *rows = chosen(app.cpm_pick);
+    if (rows->len == 1 && app.worker && app.connected && !app.busy) {
+        Job *j = cpm_job(run_view, done_view);
+        j->to = g_strdup(((Row *)rows->pdata[0])->name);
+        j->label = g_strdup_printf("Reading %s to view it", j->to);
+        start(j->label, j);
+    }
+    g_ptr_array_unref(rows);
+}
+
+/* --- which side, buttons and right-click --- */
+
+static void delete_clicked(void) { app.cpm_side ? cpm_delete() : pc_delete(); }
+static void rename_clicked(void) { app.cpm_side ? cpm_rename() : pc_rename(); }
+static void view_clicked(void) { app.cpm_side ? cpm_view() : pc_view(); }
+static void copy_clicked(void) { app.cpm_side ? copy_to_pc() : copy_to_cpm(); }
+
+static void use_side(gboolean cpm)
+{
+    if (app.cpm_side != cpm) {
+        app.cpm_side = cpm;
+        update_buttons();
+    }
+}
+
+static void pc_picked(void)
+{
+    if (picked_count(app.pc_pick))
+        use_side(FALSE);
+}
+
+static void cpm_picked(void)
+{
+    if (picked_count(app.cpm_pick))
+        use_side(TRUE);
+}
+
+/* Right-click: a row that is not selected becomes the only one selected.
+   A row that is selected keeps the whole selection. */
+static void right_click(GtkGestureClick *g, int n, double x, double y, gpointer user)
+{
+    (void)n;
+    gboolean cpm = GPOINTER_TO_INT(user);
+    GtkWidget *view = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+    GtkMultiSelection *pick = cpm ? app.cpm_pick : app.pc_pick;
+    GtkWidget *hit = gtk_widget_pick(view, x, y, GTK_PICK_DEFAULT);
+    GtkListItem *item = NULL;
+    for (GtkWidget *w = hit; w && w != view && !item; w = gtk_widget_get_parent(w))
+        item = g_object_get_data(G_OBJECT(w), "item");
+    if (item && gtk_list_item_get_item(item)) {
+        guint at = gtk_list_item_get_position(item);
+        if (!gtk_selection_model_is_selected(GTK_SELECTION_MODEL(pick), at))
+            gtk_selection_model_select_item(GTK_SELECTION_MODEL(pick), at, TRUE);
+    }
+    app.cpm_side = !cpm;                /* make use_side update even if nothing changed */
+    use_side(cpm);
+    GtkWidget *menu = cpm ? app.cpm_menu : app.pc_menu;
+    gtk_popover_set_pointing_to(GTK_POPOVER(menu), &(GdkRectangle){ (int)x, (int)y, 1, 1 });
+    gtk_popover_popup(GTK_POPOVER(menu));
+    gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
+}
+
+static void add_right_click(GtkColumnView *view, gboolean cpm)
+{
+    GMenu *m = g_menu_new(), *top = g_menu_new(), *rest = g_menu_new();
+    g_menu_append(top, cpm ? "Copy to PC" : "Copy to CP/M", "app.copy");
+    g_menu_append(top, "View", "app.view");
+    g_menu_append(rest, "Rename...", "app.rename");
+    g_menu_append(rest, cpm ? "Erase..." : "Move to Trash...", "app.delete");
+    if (!cpm)
+        g_menu_append(rest, "New folder...", "app.newfolder");
+    g_menu_append_section(m, NULL, G_MENU_MODEL(top));
+    g_menu_append_section(m, NULL, G_MENU_MODEL(rest));
+    GtkWidget *pop = gtk_popover_menu_new_from_model(G_MENU_MODEL(m));
+    gtk_widget_set_parent(pop, GTK_WIDGET(view));
+    gtk_popover_set_has_arrow(GTK_POPOVER(pop), FALSE);
+    gtk_widget_set_halign(pop, GTK_ALIGN_START);
+    *(cpm ? &app.cpm_menu : &app.pc_menu) = pop;
+    g_object_unref(top), g_object_unref(rest), g_object_unref(m);
+
+    GtkGesture *g = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(g), GDK_BUTTON_SECONDARY);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(g), GTK_PHASE_CAPTURE);
+    g_signal_connect(g, "pressed", G_CALLBACK(right_click), GINT_TO_POINTER(cpm));
+    gtk_widget_add_controller(GTK_WIDGET(view), GTK_EVENT_CONTROLLER(g));
+
+    /* The Delete key and F2, while the list has the keyboard. */
+    GtkEventController *keys = gtk_shortcut_controller_new();
+    gtk_shortcut_controller_add_shortcut(GTK_SHORTCUT_CONTROLLER(keys),
+        gtk_shortcut_new(gtk_keyval_trigger_new(GDK_KEY_Delete, 0), gtk_named_action_new("app.delete")));
+    gtk_shortcut_controller_add_shortcut(GTK_SHORTCUT_CONTROLLER(keys),
+        gtk_shortcut_new(gtk_keyval_trigger_new(GDK_KEY_F2, 0), gtk_named_action_new("app.rename")));
+    gtk_widget_add_controller(GTK_WIDGET(view), keys);
+}
+
+static void cancel_clicked(void)
+{
+    if (app.worker) {
+        say("Cancelling");
+        worker_cancel(app.worker);
+    }
+}
+
+/* --- the serial port ----------------------------------------------------- */
+
+static void find_ports(void)
+{
+    char **found = link_find_ports();
+    GStrvBuilder *all = g_strv_builder_new();
+    if (app.port_option)
+        g_strv_builder_add(all, app.port_option);
+    g_strv_builder_addv(all, (const char **)found);
+    g_strfreev(found);
+    g_strfreev(app.port_names);
+    app.port_names = g_strv_builder_unref_to_strv(all);
+
+    char *last = g_key_file_get_string(app.settings, "window", "port", NULL);
+    GtkStringList *names = gtk_string_list_new(NULL);
+    guint at = 0;
+    for (guint i = 0; app.port_names[i]; i++) {
+        gtk_string_list_take(names, g_path_get_basename(app.port_names[i]));
+        if (!app.port_option && !g_strcmp0(app.port_names[i], last))
+            at = i;
+    }
+    if (!app.port_names[0])
+        gtk_string_list_append(names, "No serial port found");
+    gtk_drop_down_set_model(app.ports, G_LIST_MODEL(names));
+    gtk_drop_down_set_selected(app.ports, at);
+    g_object_unref(names);
+    g_free(last);
+}
+
+static void disconnect_port(const char *message)
+{
+    Worker *w = g_steal_pointer(&app.worker);
+    app.connected = app.busy = FALSE;
+    if (w)
+        worker_stop(w);
+    clear_drives();
+    say(message);
+    update_buttons();
+}
+
+static void connect_clicked(void)
+{
+    if (app.worker) {
+        disconnect_port("Not connected");
+        return;
+    }
+    if (!app.port_names[0])
+        find_ports();
+    if (!app.port_names[0]) {
+        complain("No serial port found. Plug in the adapter and try again.");
+        return;
+    }
+    const char *port = app.port_names[gtk_drop_down_get_selected(app.ports)];
+    g_key_file_set_string(app.settings, "window", "port", port);
+    say("Connecting");
+    app.worker = worker_start(port);
+    update_buttons();
+}
+
+static void type_bytes(const char *data, gsize len)
+{
+    if (!app.connected) {
+        say("Not connected. Press Connect first.");
+    } else if (app.busy) {
+        say("Wait for the copy to end, or press Cancel.");
+    } else if (len && *data == '\x1b') {
+        /* An arrow key must go out in one piece. */
+        g_async_queue_push(app.worker->keys, g_bytes_new(data, len));
+    } else {
+        for (gsize i = 0; i < len; i++)
+            g_async_queue_push(app.worker->keys, g_bytes_new(data + i, 1));
+    }
+}
+
+static void takeover_clicked(void) { type_bytes("  ", 2); }
+
+/* --- colours and text size, kept in the [look] part of the settings ------ */
+
+#define TERM_FG "#c8c8c8"
+#define TERM_BG "#000000"
+
+/* The three areas the Config window sets. Lists left empty follow the desktop theme. */
+static const struct { const char *key, *title, *fg, *bg; int size; } areas[] = {
+    { "pc", "This PC list", NULL, NULL, 10 },
+    { "cpm", "CP/M drive list", NULL, NULL, 10 },
+    { "term", "Terminal", TERM_FG, TERM_BG, 14 },
+};
+
+static char *look_string(const char *area, const char *what)
+{
+    char *key = g_strdup_printf("%s-%s", area, what);
+    char *v = g_key_file_get_string(app.settings, "look", key, NULL);
+    g_free(key);
+    return v;
+}
+
+static int look_size(int area)
+{
+    char *v = look_string(areas[area].key, "size");
+    int n = v ? atoi(v) : 0;
+    g_free(v);
+    return n >= 6 && n <= 72 ? n : areas[area].size;
+}
+
+static gboolean term_fits(void)
+{
+    char *v = look_string("term", "fit");
+    gboolean fit = !v || strcmp(v, "false");
+    g_free(v);
+    return fit;
+}
+
+/* --- the terminal -------------------------------------------------------- */
+
+/* The machine uses the PC character set. VTE wants UTF-8. */
+static void terminal_show(GBytes *bytes)
+{
+    static const gunichar high[128] = {
+        0x00c7, 0x00fc, 0x00e9, 0x00e2, 0x00e4, 0x00e0, 0x00e5, 0x00e7, 0x00ea, 0x00eb, 0x00e8,
+        0x00ef, 0x00ee, 0x00ec, 0x00c4, 0x00c5, 0x00c9, 0x00e6, 0x00c6, 0x00f4, 0x00f6, 0x00f2,
+        0x00fb, 0x00f9, 0x00ff, 0x00d6, 0x00dc, 0x00a2, 0x00a3, 0x00a5, 0x20a7, 0x0192, 0x00e1,
+        0x00ed, 0x00f3, 0x00fa, 0x00f1, 0x00d1, 0x00aa, 0x00ba, 0x00bf, 0x2310, 0x00ac, 0x00bd,
+        0x00bc, 0x00a1, 0x00ab, 0x00bb, 0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562,
+        0x2556, 0x2555, 0x2563, 0x2551, 0x2557, 0x255d, 0x255c, 0x255b, 0x2510, 0x2514, 0x2534,
+        0x252c, 0x251c, 0x2500, 0x253c, 0x255e, 0x255f, 0x255a, 0x2554, 0x2569, 0x2566, 0x2560,
+        0x2550, 0x256c, 0x2567, 0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256b,
+        0x256a, 0x2518, 0x250c, 0x2588, 0x2584, 0x258c, 0x2590, 0x2580, 0x03b1, 0x00df, 0x0393,
+        0x03c0, 0x03a3, 0x03c3, 0x00b5, 0x03c4, 0x03a6, 0x0398, 0x03a9, 0x03b4, 0x221e, 0x03c6,
+        0x03b5, 0x2229, 0x2261, 0x00b1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00f7, 0x2248, 0x00b0,
+        0x2219, 0x00b7, 0x221a, 0x207f, 0x00b2, 0x25a0, 0x00a0,
+    };
+    gsize n;
+    const guint8 *p = g_bytes_get_data(bytes, &n);
+    GString *out = g_string_sized_new(n);
+    for (gsize i = 0; i < n; i++) {
+        if (p[i] >= 0x80)
+            g_string_append_unichar(out, high[p[i] - 0x80]);
+        else if (p[i] != 0x0e && p[i] != 0x0f && p[i] != 0x7f)   /* these would change the letters */
+            g_string_append_c(out, p[i]);
+    }
+    vte_terminal_feed(VTE_TERMINAL(app.term), out->str, out->len);
+    g_string_free(out, TRUE);
+}
+
+static int rows_wanted(void) { return gtk_drop_down_get_selected(app.rows) == 0 ? 24 : 30; }
+
+/* Use the largest letters that show the whole screen: 80 columns, 24 or 30 lines. */
+static gboolean terminal_fit(gpointer user)
+{
+    (void)user;
+    app.fit_timer = 0;
+    VteTerminal *t = VTE_TERMINAL(app.term);
+    int w = gtk_widget_get_width(app.term_area) - 4, h = gtk_widget_get_height(app.term_area) - 4;
+    PangoFontDescription *font = pango_font_description_from_string("monospace");
+    gtk_widget_set_sensitive(GTK_WIDGET(app.rows), term_fits());
+    if (!term_fits()) {
+        /* The size chosen in Config. Like any terminal, it fills the pane and the
+           columns and lines are what fit. */
+        pango_font_description_set_size(font, look_size(2) * PANGO_SCALE);
+        vte_terminal_set_font(t, font);
+        gtk_widget_set_halign(app.term, GTK_ALIGN_FILL);
+        gtk_widget_set_valign(app.term, GTK_ALIGN_FILL);
+        pango_font_description_free(font);
+        return G_SOURCE_REMOVE;
+    }
+    gtk_widget_set_halign(app.term, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(app.term, GTK_ALIGN_CENTER);
+    int low = 6, high = 48;
+    while (low < high) {
+        int px = (low + high + 1) / 2;
+        pango_font_description_set_absolute_size(font, px * PANGO_SCALE);
+        vte_terminal_set_font(t, font);
+        if (vte_terminal_get_char_width(t) * 80 <= w &&
+            vte_terminal_get_char_height(t) * rows_wanted() <= h)
+            low = px;
+        else
+            high = px - 1;
+    }
+    pango_font_description_set_absolute_size(font, low * PANGO_SCALE);
+    vte_terminal_set_font(t, font);
+    vte_terminal_set_size(t, 80, rows_wanted());
+    pango_font_description_free(font);
+    return G_SOURCE_REMOVE;
+}
+
+/* Keeps the columns x lines readout up to date, every frame, while the window is dragged. */
+static gboolean show_size(GtkWidget *w, GdkFrameClock *clock, gpointer user)
+{
+    (void)clock, (void)user;
+    static long cols, rows;
+    long c = vte_terminal_get_column_count(VTE_TERMINAL(w)), r = vte_terminal_get_row_count(VTE_TERMINAL(w));
+    if (c != cols || r != rows) {
+        cols = c, rows = r;
+        char *text = g_strdup_printf("%ld x %ld", c, r);
+        gtk_label_set_text(GTK_LABEL(app.term_size), text);
+        g_free(text);
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static void terminal_resized(void)
+{
+    if (!app.fit_timer)
+        app.fit_timer = g_idle_add(terminal_fit, NULL);
+}
+
+static void terminal_commit(VteTerminal *t, const char *text, guint len, gpointer user)
+{
+    (void)t, (void)user;
+    /* Plain ASCII only. CP/M programs such as WordStar use the top bit for their own
+       purposes, so other characters are left out rather than sent. */
+    GString *out = g_string_new(NULL);
+    for (guint i = 0; i < len; i++)
+        if (!(text[i] & 0x80))
+            g_string_append_c(out, text[i]);
+    type_bytes(out->str, out->len);
+    g_string_free(out, TRUE);
+}
+
+/* The same codes that the machine's own keyboard gives. */
+static gboolean terminal_key(GtkEventControllerKey *c, guint key, guint code,
+                             GdkModifierType mods, gpointer user)
+{
+    (void)c, (void)code, (void)user;
+    static const struct { guint key; const char *text; } keys[] = {
+        { GDK_KEY_Up, "\x1b[A" },       { GDK_KEY_Down, "\x1b[B" },
+        { GDK_KEY_Right, "\x1b[C" },    { GDK_KEY_Left, "\x1b[D" },
+        { GDK_KEY_Home, "\x1b[1~" },    { GDK_KEY_Insert, "\x1b[2~" },
+        { GDK_KEY_Delete, "\x1b[3~" },  { GDK_KEY_End, "\x1b[4~" },
+        { GDK_KEY_Page_Up, "\x1b[5~" }, { GDK_KEY_Page_Down, "\x1b[6~" },
+        { GDK_KEY_F1, "\x1bOP" },       { GDK_KEY_F2, "\x1bOQ" },
+        { GDK_KEY_F3, "\x1bOR" },       { GDK_KEY_F4, "\x1bOS" },
+        { GDK_KEY_Return, "\r" },       { GDK_KEY_KP_Enter, "\r" },
+        { GDK_KEY_BackSpace, "\b" },    { GDK_KEY_Tab, "\t" },
+        { GDK_KEY_Escape, "\x1b" },
+    };
+    VteTerminal *t = VTE_TERMINAL(app.term);
+    gboolean ctrl = mods & GDK_CONTROL_MASK, shift = mods & GDK_SHIFT_MASK;
+    if (ctrl && shift && gdk_keyval_to_lower(key) == GDK_KEY_c) {
+        vte_terminal_copy_clipboard_format(t, VTE_FORMAT_TEXT);
+        return TRUE;
+    }
+    if (ctrl && shift && gdk_keyval_to_lower(key) == GDK_KEY_v) {
+        vte_terminal_paste_clipboard(t);
+        return TRUE;
+    }
+    if (shift && (key == GDK_KEY_Page_Up || key == GDK_KEY_Page_Down)) {
+        GtkAdjustment *a = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(t));
+        double step = gtk_adjustment_get_page_size(a) / 2;
+        gtk_adjustment_set_value(a, gtk_adjustment_get_value(a) +
+                                        (key == GDK_KEY_Page_Up ? -step : step));
+        return TRUE;
+    }
+    for (gsize i = 0; i < G_N_ELEMENTS(keys); i++)
+        if (keys[i].key == key) {
+            GtkAdjustment *a = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(t));
+            gtk_adjustment_set_value(a, gtk_adjustment_get_upper(a));
+            type_bytes(keys[i].text, strlen(keys[i].text));
+            return TRUE;
+        }
+    return FALSE;
+}
+
+/* --- news from the worker ------------------------------------------------ */
+
+static gboolean deliver(gpointer data)
+{
+    Message *m = data;
+    if (!app.worker || m->worker != app.worker->number)
+        return G_SOURCE_REMOVE;
+    switch (m->kind) {
+    case MSG_TEXT:
+        terminal_show(m->bytes);
+        break;
+    case MSG_CONNECTED:
+        app.connected = TRUE;
+        gtk_widget_grab_focus(app.term);
+        read_drives(TRUE);
+        break;
+    case MSG_LOST: {
+        char *text = g_steal_pointer(&m->text);
+        disconnect_port(text);
+        find_ports();
+        complain(text);
+        g_free(text);
+        break;
+    }
+    case MSG_PROGRESS:
+        if (app.busy) {
+            say(m->text);
+            gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app.bar),
+                                          m->total ? MIN(1.0, (double)m->done / m->total) : 0);
+        }
+        break;
+    case MSG_JOB:
+        app.busy = FALSE;
+        update_buttons();
+        m->job->done(m->job);
+        break;
+    }
+    return G_SOURCE_REMOVE;
+}
+
+/* --- the window ---------------------------------------------------------- */
+
+static void cell_setup(GtkSignalListItemFactory *f, GtkListItem *item, gpointer user)
+{
+    (void)f;
+    Column col = GPOINTER_TO_INT(user);
+    GtkWidget *label = gtk_label_new(NULL);
+    gtk_label_set_xalign(GTK_LABEL(label), col == COL_SIZE || col == COL_BYTES ? 1 : 0);
+    g_object_set_data(G_OBJECT(label), "item", item);     /* for the right-click menu */
+    if (col != COL_NAME) {
+        gtk_list_item_set_child(item, label);
+        return;
+    }
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_box_append(GTK_BOX(box), gtk_image_new());
+    gtk_box_append(GTK_BOX(box), label);
+    g_object_set_data(G_OBJECT(box), "item", item);
+    gtk_list_item_set_child(item, box);
+}
+
+static void cell_bind(GtkSignalListItemFactory *f, GtkListItem *item, gpointer user)
+{
+    (void)f;
+    Column col = GPOINTER_TO_INT(user);
+    Row *r = gtk_list_item_get_item(item);
+    GtkWidget *child = gtk_list_item_get_child(item);
+    char *text = NULL;
+    switch (col) {
+    case COL_NAME:
+        gtk_image_set_from_icon_name(GTK_IMAGE(gtk_widget_get_first_child(child)),
+                                     r->folder ? "folder-symbolic" : "text-x-generic-symbolic");
+        child = gtk_widget_get_last_child(child);
+        text = g_strdup(r->name);
+        break;
+    case COL_SIZE:
+        text = r->folder ? g_strdup("") : g_format_size(r->size);
+        break;
+    case COL_BYTES:
+        text = g_strdup_printf("%'" G_GINT64_FORMAT, r->size);
+        break;
+    case COL_DATE: {
+        GDateTime *t = g_date_time_new_from_unix_local(r->time);
+        text = t ? g_date_time_format(t, "%x %H:%M") : g_strdup("");
+        g_clear_pointer(&t, g_date_time_unref);
+        break;
+    }
+    case COL_NOTES:
+        text = g_strdup(r->notes);
+        break;
+    }
+    gtk_label_set_text(GTK_LABEL(child), text);
+    g_free(text);
+}
+
+static int compare(gconstpointer a, gconstpointer b, gpointer user)
+{
+    const Row *x = a, *y = b;
+    if (x->folder != y->folder)
+        return y->folder - x->folder;
+    switch (GPOINTER_TO_INT(user)) {
+    case COL_SIZE:
+    case COL_BYTES:
+        return (x->size > y->size) - (x->size < y->size);
+    case COL_DATE:
+        return (x->time > y->time) - (x->time < y->time);
+    case COL_NOTES:
+        return g_strcmp0(x->notes, y->notes);
+    default:
+        return g_utf8_collate(x->name, y->name);
+    }
+}
+
+static GtkColumnViewColumn *add_column(GtkColumnView *v, const char *title, Column col, int width)
+{
+    GtkListItemFactory *f = gtk_signal_list_item_factory_new();
+    g_signal_connect(f, "setup", G_CALLBACK(cell_setup), GINT_TO_POINTER(col));
+    g_signal_connect(f, "bind", G_CALLBACK(cell_bind), GINT_TO_POINTER(col));
+    GtkColumnViewColumn *c = gtk_column_view_column_new(title, f);
+    GtkSorter *s = GTK_SORTER(gtk_custom_sorter_new(compare, GINT_TO_POINTER(col), NULL));
+    gtk_column_view_column_set_sorter(c, s);
+    g_object_unref(s);
+    gtk_column_view_column_set_resizable(c, TRUE);
+    if (width)
+        gtk_column_view_column_set_fixed_width(c, width);
+    else
+        gtk_column_view_column_set_expand(c, TRUE);
+    gtk_column_view_append_column(v, c);
+    g_object_unref(c);          /* the view still holds it */
+    return c;
+}
+
+static GtkColumnView *file_view(GListStore **files, GtkMultiSelection **pick)
+{
+    GtkColumnView *v = GTK_COLUMN_VIEW(gtk_column_view_new(NULL));
+    *files = g_list_store_new(ROW_TYPE);
+    GtkSorter *sorter = g_object_ref(gtk_column_view_get_sorter(v));
+    GtkSortListModel *sorted = gtk_sort_list_model_new(G_LIST_MODEL(g_object_ref(*files)), sorter);
+    *pick = gtk_multi_selection_new(G_LIST_MODEL(sorted));
+    gtk_column_view_set_model(v, GTK_SELECTION_MODEL(*pick));
+    gtk_column_view_set_enable_rubberband(v, TRUE);
+    gtk_widget_add_css_class(GTK_WIDGET(v), "data-table");
+    g_signal_connect(*pick, "selection-changed", G_CALLBACK(update_buttons), NULL);
+    return v;
+}
+
+static GtkWidget *button(const char *label, const char *tip, GCallback clicked)
+{
+    GtkWidget *b = gtk_button_new_with_label(label);
+    set_tip(b, tip);
+    g_signal_connect(b, "clicked", clicked, NULL);
+    return b;
+}
+
+
+static GtkWidget *scrolled(GtkColumnView *view)
+{
+    GtkWidget *s = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(s), GTK_WIDGET(view));
+    gtk_scrolled_window_set_has_frame(GTK_SCROLLED_WINDOW(s), TRUE);
+    gtk_widget_set_vexpand(s, TRUE);
+    return s;
+}
+
+static void about(void)
+{
+    GdkTexture *picture = gdk_texture_new_from_resource(PICTURE);
+    static const char *const authors[] = { "John Scherer", NULL };
+    gtk_show_about_dialog(app.window, "program-name", "PIPLine", "logo", picture, "comments",
+                          "Copies files between this PC and a RomWBW CP/M machine over the "
+                          "serial port.", "authors", authors, "copyright", "Copyright 2026 John Scherer", "license-type", GTK_LICENSE_MIT_X11,
+                          "website", "https://github.com/jrsphoto/PIPline",
+                          "website-label", "github.com/jrsphoto/PIPline", NULL);
+    g_object_unref(picture);
+}
+
+static GtkWidget *build_top(void)
+{
+    GtkWidget *top = hbox(), *b = gtk_button_new(), *gap = hbox();
+    GtkWidget *picture = gtk_image_new_from_resource(PICTURE);
+    gtk_image_set_pixel_size(GTK_IMAGE(picture), 48);
+    gtk_button_set_child(GTK_BUTTON(b), picture);
+    gtk_button_set_has_frame(GTK_BUTTON(b), FALSE);
+    set_tip(b, "About PIPLine");
+    gtk_widget_set_focusable(b, FALSE);
+    g_signal_connect(b, "clicked", G_CALLBACK(about), NULL);
+
+    app.ports = GTK_DROP_DOWN(gtk_drop_down_new(NULL, NULL));
+    app.connect = button("Connect", NULL, G_CALLBACK(connect_clicked));
+    app.takeover = button("Move console here",
+                          "Sends two spaces. Use it at the Boot prompt, when the console is on "
+                          "the VGA screen.", G_CALLBACK(takeover_clicked));
+    app.convert = gtk_check_button_new_with_label("Convert text files");
+    set_tip(app.convert,
+                                "Changes Linux line ends to CP/M line ends, and back, in plain "
+                                "text files. Programs and other files are never changed.");
+    app.rows = GTK_DROP_DOWN(gtk_drop_down_new_from_strings(
+        (const char *[]){ "24 lines", "30 lines", NULL }));
+    gtk_widget_set_hexpand(gap, TRUE);
+
+    add(top, b);
+    add(top, gtk_label_new("Serial Port:"));
+    add(top, GTK_WIDGET(app.ports));
+    add(top, app.connect);
+    add(top, app.takeover);
+    add(top, gap);
+    add(top, app.convert);
+    add(top, gtk_label_new("Terminal:"));
+    add(top, GTK_WIDGET(app.rows));
+    app.term_size = gtk_label_new("");
+    set_tip(app.term_size, "Columns x lines that the terminal shows now");
+    gtk_label_set_width_chars(GTK_LABEL(app.term_size), 8);
+    gtk_label_set_xalign(GTK_LABEL(app.term_size), 1);
+    gtk_widget_add_css_class(app.term_size, "dim-label");
+    add(top, app.term_size);
+    for (GtkWidget *w = gtk_widget_get_first_child(top); w; w = gtk_widget_get_next_sibling(w))
+        gtk_widget_set_valign(w, GTK_ALIGN_CENTER);
+    return top;
+}
+
+static GtkWidget *build_panes(void)
+{
+    /* Left: the PC */
+    GtkWidget *left = vbox(), *bar = hbox();
+    app.path = gtk_entry_new();
+    gtk_widget_set_hexpand(app.path, TRUE);
+    g_signal_connect(app.path, "activate", G_CALLBACK(path_entered), NULL);
+    GtkWidget *up = gtk_button_new_from_icon_name("go-up-symbolic");
+    set_tip(up, "Go up one folder");
+    g_signal_connect(up, "clicked", G_CALLBACK(go_up), NULL);
+    add(bar, gtk_label_new("This PC"));
+    add(bar, app.path);
+    add(bar, up);
+    add(bar, button("Browse", NULL, G_CALLBACK(browse)));
+    app.pc_view = file_view(&app.pc_files, &app.pc_pick);
+    gtk_widget_set_name(GTK_WIDGET(app.pc_view), "pc-list");
+    GtkColumnViewColumn *name = add_column(app.pc_view, "Name", COL_NAME, 0);
+    add_column(app.pc_view, "Size", COL_SIZE, 90);
+    add_column(app.pc_view, "Date", COL_DATE, 150);
+    gtk_column_view_sort_by_column(app.pc_view, name, GTK_SORT_ASCENDING);
+    g_signal_connect(app.pc_view, "activate", G_CALLBACK(pc_opened), NULL);
+    g_signal_connect(app.pc_pick, "selection-changed", G_CALLBACK(pc_picked), NULL);
+    add_right_click(app.pc_view, FALSE);
+    add(left, bar);
+    add(left, scrolled(app.pc_view));
+
+    /* Middle: the copy buttons. Right: the CP/M drive. */
+    GtkWidget *middle = vbox(), *right = vbox();
+    app.send = button("Copy to CP/M  →", NULL, G_CALLBACK(copy_to_cpm));
+    app.get = button("←  Copy to PC", NULL, G_CALLBACK(copy_to_pc));
+    gtk_widget_set_valign(middle, GTK_ALIGN_CENTER);
+    add(middle, app.send);
+    add(middle, app.get);
+    GtkWidget *line = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_widget_set_margin_top(line, 12);
+    gtk_widget_set_margin_bottom(line, 6);
+    add(middle, line);
+    app.side_label = gtk_label_new("Selected on this PC");
+    gtk_widget_add_css_class(app.side_label, "dim-label");
+    set_tip(app.side_label, "These buttons work on the list you used last");
+    add(middle, app.side_label);
+    app.view = button("View", "Shows a file as text, or in hex if it is a program",
+                      G_CALLBACK(view_clicked));
+    app.ren = button("Rename...", "Gives one file a new name. Key: F2", G_CALLBACK(rename_clicked));
+    app.del = button("Delete...", "PC files go to the Trash. CP/M files are erased for good. "
+                                  "Key: Delete", G_CALLBACK(delete_clicked));
+    app.mkdir = button("New folder...", "Makes a folder on this PC", G_CALLBACK(pc_new_folder));
+    add(middle, app.view);
+    add(middle, app.ren);
+    add(middle, app.del);
+    add(middle, app.mkdir);
+
+    bar = hbox();
+    app.drives = GTK_DROP_DOWN(gtk_drop_down_new(NULL, NULL));
+    gtk_widget_set_hexpand(GTK_WIDGET(app.drives), TRUE);
+    g_signal_connect(app.drives, "notify::selected", G_CALLBACK(drive_chosen), NULL);
+    app.refresh = button("Refresh", NULL, G_CALLBACK(refresh_clicked));
+    add(bar, gtk_label_new("CP/M drive"));
+    add(bar, GTK_WIDGET(app.drives));
+    add(bar, app.refresh);
+    app.cpm_view = file_view(&app.cpm_files, &app.cpm_pick);
+    gtk_widget_set_name(GTK_WIDGET(app.cpm_view), "cpm-list");
+    name = add_column(app.cpm_view, "Name", COL_NAME, 0);
+    add_column(app.cpm_view, "Size", COL_BYTES, 90);
+    add_column(app.cpm_view, "Notes", COL_NOTES, 130);
+    gtk_column_view_sort_by_column(app.cpm_view, name, GTK_SORT_ASCENDING);
+    g_signal_connect(app.cpm_pick, "selection-changed", G_CALLBACK(cpm_picked), NULL);
+    add_right_click(app.cpm_view, TRUE);
+    add(right, bar);
+    add(right, scrolled(app.cpm_view));
+
+    GtkWidget *rest = hbox();
+    gtk_widget_set_hexpand(right, TRUE);
+    gtk_widget_set_margin_start(middle, 6);
+    add(rest, middle);
+    add(rest, right);
+    gtk_widget_set_margin_end(left, 6);
+    app.panes = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_paned_set_start_child(GTK_PANED(app.panes), left);
+    gtk_paned_set_end_child(GTK_PANED(app.panes), rest);
+    gtk_paned_set_shrink_start_child(GTK_PANED(app.panes), FALSE);
+    gtk_paned_set_shrink_end_child(GTK_PANED(app.panes), FALSE);
+    gtk_widget_set_vexpand(app.panes, TRUE);
+    return app.panes;
+}
+
+static GtkWidget *build_status(void)
+{
+    GtkWidget *line = hbox();
+    app.status = gtk_label_new("Not connected");
+    gtk_label_set_xalign(GTK_LABEL(app.status), 0);
+    gtk_label_set_wrap(GTK_LABEL(app.status), TRUE);
+    gtk_widget_set_hexpand(app.status, TRUE);
+    app.bar = gtk_progress_bar_new();
+    gtk_widget_set_size_request(app.bar, 250, -1);
+    gtk_widget_set_valign(app.bar, GTK_ALIGN_CENTER);
+    app.cancel = button("Cancel", NULL, G_CALLBACK(cancel_clicked));
+    gtk_widget_set_margin_bottom(line, 6);
+    add(line, app.status);
+    add(line, app.bar);
+    add(line, app.cancel);
+    return line;
+}
+
+static GtkWidget *build_terminal(void)
+{
+    static const char *const colours[16] = {
+        "#000000", "#c03030", "#30a030", "#b08020", "#4060d0", "#a040a0", "#30a0a0", "#c8c8c8",
+        "#707070", "#ff6060", "#60e060", "#ffe060", "#80a0ff", "#ff80ff", "#60f0f0", "#ffffff",
+    };
+    GdkRGBA c[16];
+    for (int i = 0; i < 16; i++)
+        gdk_rgba_parse(&c[i], colours[i]);
+    app.term = vte_terminal_new();
+    VteTerminal *t = VTE_TERMINAL(app.term);
+    vte_terminal_set_colors(t, &c[7], &c[0], c, 16);
+    vte_terminal_set_bold_is_bright(t, TRUE);
+    vte_terminal_set_scrollback_lines(t, 3000);
+    vte_terminal_set_audible_bell(t, FALSE);
+    vte_terminal_set_scroll_on_keystroke(t, TRUE);
+    vte_terminal_set_cursor_blink_mode(t, VTE_CURSOR_BLINK_OFF);
+    vte_terminal_set_size(t, 80, 30);
+    g_signal_connect(t, "commit", G_CALLBACK(terminal_commit), NULL);
+    gtk_widget_add_tick_callback(app.term, show_size, NULL, NULL);
+    GtkEventController *keys = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(terminal_key), NULL);
+    gtk_widget_add_controller(app.term, keys);
+    gtk_widget_set_halign(app.term, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(app.term, GTK_ALIGN_CENTER);
+
+    /* The black area takes the space. The terminal sits on it at exactly its own size. */
+    app.term_area = gtk_drawing_area_new();
+    gtk_widget_set_size_request(app.term_area, 480, 180);
+    g_signal_connect(app.term_area, "resize", G_CALLBACK(terminal_resized), NULL);
+    GtkWidget *over = gtk_overlay_new(), *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(over, "screen");
+    gtk_overlay_set_child(GTK_OVERLAY(over), app.term_area);
+    gtk_overlay_add_overlay(GTK_OVERLAY(over), app.term);
+    gtk_widget_set_hexpand(over, TRUE);
+    add(box, over);
+    add(box, gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL,
+                               gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(t))));
+    return box;
+}
+
+/* Puts the [look] settings on the screen. */
+static void apply_look(void)
+{
+    GString *css = g_string_new(NULL);
+    static const char *const names[] = { "pc-list", "cpm-list" };
+    for (int i = 0; i < 2; i++) {
+        char *fg = look_string(areas[i].key, "fg"), *bg = look_string(areas[i].key, "bg");
+        char *size = look_string(areas[i].key, "size");
+        g_string_append_printf(css, "#%s listview {", names[i]);
+        if (fg)
+            g_string_append_printf(css, " color: %s;", fg);
+        if (bg)
+            g_string_append_printf(css, " background-color: %s;", bg);
+        g_string_append(css, " }\n");
+        if (size)
+            g_string_append_printf(css, "#%s { font-size: %dpt; }\n", names[i], look_size(i));
+        g_free(fg), g_free(bg), g_free(size);
+    }
+    char *fg = look_string("term", "fg"), *bg = look_string("term", "bg");
+    GdkRGBA f, b;
+    if (!fg || !gdk_rgba_parse(&f, fg))
+        gdk_rgba_parse(&f, TERM_FG);
+    if (!bg || !gdk_rgba_parse(&b, bg))
+        gdk_rgba_parse(&b, TERM_BG);
+    vte_terminal_set_color_foreground(VTE_TERMINAL(app.term), &f);
+    vte_terminal_set_color_background(VTE_TERMINAL(app.term), &b);
+    char *back = gdk_rgba_to_string(&b);
+    g_string_append_printf(css, ".screen { background: %s; }\n", back);
+    g_free(back), g_free(fg), g_free(bg);
+
+    gtk_css_provider_load_from_string(app.look_css, css->str);
+    g_string_free(css, TRUE);
+    terminal_resized();
+}
+
+static void look_changed(GtkWidget *w)
+{
+    if (app.filling_look)
+        return;
+    const char *key = g_object_get_data(G_OBJECT(w), "key");
+    if (GTK_IS_COLOR_DIALOG_BUTTON(w)) {
+        char *v = gdk_rgba_to_string(gtk_color_dialog_button_get_rgba(GTK_COLOR_DIALOG_BUTTON(w)));
+        g_key_file_set_string(app.settings, "look", key, v);
+        g_free(v);
+    } else if (GTK_IS_SPIN_BUTTON(w)) {
+        g_key_file_set_integer(app.settings, "look", key,
+                               gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(w)));
+    } else {
+        gboolean fit = gtk_check_button_get_active(GTK_CHECK_BUTTON(w));
+        g_key_file_set_boolean(app.settings, "look", key, fit);
+    }
+    GtkWidget *spin = g_object_get_data(G_OBJECT(app.look_window), "term-size");
+    gtk_widget_set_sensitive(spin, !term_fits());
+    apply_look();
+}
+
+/* Shows the saved values, or what is on the screen now when nothing is saved. */
+static void fill_look(void)
+{
+    GtkWidget *win = app.look_window;
+    app.filling_look = TRUE;
+    for (int i = 0; i < 3; i++) {
+        GtkWidget *view = i == 0 ? GTK_WIDGET(app.pc_view) : i == 1 ? GTK_WIDGET(app.cpm_view) : NULL;
+        for (int j = 0; j < 2; j++) {
+            const char *what = j ? "bg" : "fg";
+            char *key = g_strdup_printf("%s-%s", areas[i].key, what);
+            char *v = look_string(areas[i].key, what);
+            GdkRGBA c;
+            if (v && gdk_rgba_parse(&c, v)) {
+            } else if (i == 2) {
+                gdk_rgba_parse(&c, j ? TERM_BG : TERM_FG);
+            } else {
+                /* The theme's colours. The background is a guess from the text colour. */
+                GdkRGBA text;
+                gtk_widget_get_color(view, &text);
+                if (!j)
+                    c = text;
+                else
+                    gdk_rgba_parse(&c, text.red + text.green + text.blue > 1.5 ? "#222226" : "#ffffff");
+            }
+            gtk_color_dialog_button_set_rgba(g_object_get_data(G_OBJECT(win), key), &c);
+            g_free(key), g_free(v);
+        }
+        char *key = g_strdup_printf("%s-size", areas[i].key);
+        gtk_spin_button_set_value(g_object_get_data(G_OBJECT(win), key), look_size(i));
+        g_free(key);
+    }
+    gtk_check_button_set_active(g_object_get_data(G_OBJECT(win), "term-fit"), term_fits());
+    gtk_widget_set_sensitive(g_object_get_data(G_OBJECT(win), "term-size"), !term_fits());
+    app.filling_look = FALSE;
+}
+
+static void look_defaults(void)
+{
+    g_key_file_remove_group(app.settings, "look", NULL);
+    apply_look();
+    fill_look();
+}
+
+static void tips_toggled(GtkCheckButton *b)
+{
+    show_tips(gtk_check_button_get_active(b));
+    g_key_file_set_boolean(app.settings, "window", "tooltips", tips_on);
+}
+
+static GtkWidget *look_widget(GtkWidget *w, const char *key, const char *signal)
+{
+    g_object_set_data_full(G_OBJECT(w), "key", g_strdup(key), g_free);
+    g_object_set_data(G_OBJECT(app.look_window), key, w);
+    g_signal_connect(w, signal, G_CALLBACK(look_changed), NULL);
+    gtk_widget_set_valign(w, GTK_ALIGN_CENTER);
+    return w;
+}
+
+static void show_look(void)
+{
+    if (app.look_window) {
+        gtk_window_present(GTK_WINDOW(app.look_window));
+        return;
+    }
+    GtkWidget *win = gtk_window_new();
+    app.look_window = win;
+    gtk_window_set_title(GTK_WINDOW(win), "Colours and text size");
+    gtk_window_set_transient_for(GTK_WINDOW(win), app.window);
+    gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
+    gtk_window_set_hide_on_close(GTK_WINDOW(win), TRUE);
+
+    GtkWidget *grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 10);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 16);
+    static const char *const heads[] = { "Text colour", "Background", "Text size" };
+    for (int c = 0; c < 3; c++) {
+        GtkWidget *l = gtk_label_new(heads[c]);
+        gtk_widget_add_css_class(l, "heading");
+        gtk_grid_attach(GTK_GRID(grid), l, c + 1, 0, 1, 1);
+    }
+    for (int i = 0; i < 3; i++) {
+        GtkWidget *l = gtk_label_new(areas[i].title);
+        gtk_label_set_xalign(GTK_LABEL(l), 0);
+        gtk_grid_attach(GTK_GRID(grid), l, 0, i + 1, 1, 1);
+        for (int j = 0; j < 2; j++) {
+            GtkColorDialog *d = gtk_color_dialog_new();
+            gtk_color_dialog_set_with_alpha(d, FALSE);
+            char *key = g_strdup_printf("%s-%s", areas[i].key, j ? "bg" : "fg");
+            gtk_grid_attach(GTK_GRID(grid),
+                            look_widget(gtk_color_dialog_button_new(d), key, "notify::rgba"),
+                            j + 1, i + 1, 1, 1);
+            g_free(key);
+        }
+        char *key = g_strdup_printf("%s-size", areas[i].key);
+        GtkWidget *spin = gtk_spin_button_new_with_range(6, 72, 1);
+        gtk_grid_attach(GTK_GRID(grid), look_widget(spin, key, "value-changed"), 3, i + 1, 1, 1);
+        g_free(key);
+    }
+    GtkWidget *fit = gtk_check_button_new_with_label("Fit the terminal text to the pane");
+    set_tip(fit, "Uses the largest text that shows all 80 columns. Untick "
+                                     "it to use the terminal text size above.");
+    gtk_grid_attach(GTK_GRID(grid), look_widget(fit, "term-fit", "toggled"), 1, 4, 3, 1);
+    GtkWidget *tips = gtk_check_button_new_with_label("Show tooltips");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(tips), tips_on);
+    set_tip(tips, "The notes that come up when the mouse rests on a button");
+    g_signal_connect(tips, "toggled", G_CALLBACK(tips_toggled), NULL);
+    gtk_grid_attach(GTK_GRID(grid), tips, 1, 5, 3, 1);
+
+    GtkWidget *buttons = hbox(), *gap = hbox();
+    gtk_widget_set_hexpand(gap, TRUE);
+    add(buttons, button("Defaults", "Puts all colours and sizes back as they were at first",
+                        G_CALLBACK(look_defaults)));
+    add(buttons, gap);
+    GtkWidget *close = gtk_button_new_with_label("Close");
+    g_signal_connect_swapped(close, "clicked", G_CALLBACK(gtk_window_close), win);
+    add(buttons, close);
+
+    GtkWidget *box = vbox();
+    gtk_box_set_spacing(GTK_BOX(box), 18);
+    gtk_widget_set_margin_start(box, 18);
+    gtk_widget_set_margin_end(box, 18);
+    gtk_widget_set_margin_top(box, 18);
+    gtk_widget_set_margin_bottom(box, 18);
+    add(box, grid);
+    add(box, buttons);
+    gtk_window_set_child(GTK_WINDOW(win), box);
+    fill_look();
+    gtk_window_present(GTK_WINDOW(win));
+}
+
+static char *settings_path(void)
+{
+    return g_build_filename(g_get_user_config_dir(), "rcbus", "pipline.conf", NULL);
+}
+
+static int setting(const char *key, int otherwise)
+{
+    GError *e = NULL;
+    int n = g_key_file_get_integer(app.settings, "window", key, &e);
+    if (!e)
+        return n;
+    g_error_free(e);
+    return otherwise;
+}
+
+static void save_settings(void)
+{
+    int w, h;
+    gtk_window_get_default_size(app.window, &w, &h);
+    g_key_file_set_integer(app.settings, "window", "width", w);
+    g_key_file_set_integer(app.settings, "window", "height", h);
+    g_key_file_set_boolean(app.settings, "window", "maximized", gtk_window_is_maximized(app.window));
+    g_key_file_set_integer(app.settings, "window", "panes",
+                           gtk_paned_get_position(GTK_PANED(app.panes)));
+    g_key_file_set_integer(app.settings, "window", "split",
+                           gtk_paned_get_position(GTK_PANED(app.split)));
+    g_key_file_set_integer(app.settings, "window", "rows", rows_wanted());
+    g_key_file_set_integer(app.settings, "window", "text",
+                           gtk_check_button_get_active(GTK_CHECK_BUTTON(app.convert)));
+    g_key_file_set_string(app.settings, "window", "folder", app.folder);
+    if (app.drive_letter)
+        g_key_file_set_string(app.settings, "window", "drive", app.drive_letter);
+    char *path = settings_path(), *dir = g_path_get_dirname(path);
+    g_mkdir_with_parents(dir, 0755);
+    g_key_file_save_to_file(app.settings, path, NULL);
+    g_free(dir);
+    g_free(path);
+}
+
+static gboolean close_window(void)
+{
+    if (app.busy) {
+        complain("Wait for the copy to end, or press Cancel.");
+        return TRUE;
+    }
+    save_settings();
+    disconnect_port("Not connected");
+    g_clear_handle_id(&app.reload_timer, g_source_remove);
+    g_clear_handle_id(&app.fit_timer, g_source_remove);
+    g_clear_object(&app.watch);
+    return FALSE;
+}
+
+static void build_window(GtkApplication *gtk)
+{
+    app.settings = g_key_file_new();
+    char *path = settings_path();
+    g_key_file_load_from_file(app.settings, path, G_KEY_FILE_NONE, NULL);
+    g_free(path);
+    GError *no = NULL;
+    tips_on = g_key_file_get_boolean(app.settings, "window", "tooltips", &no) || no;
+    g_clear_error(&no);
+
+    app.look_css = gtk_css_provider_new();
+    gtk_style_context_add_provider_for_display(gdk_display_get_default(),
+                                               GTK_STYLE_PROVIDER(app.look_css),
+                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+
+    app.window = GTK_WINDOW(gtk_application_window_new(gtk));
+    gtk_application_window_set_show_menubar(GTK_APPLICATION_WINDOW(app.window), TRUE);
+    gtk_window_set_title(app.window, "PIPLine");
+    gtk_window_set_icon_name(app.window, APP_ID);
+    GtkWidget *main = vbox(), *upper = vbox();
+    gtk_widget_set_margin_start(main, 8);
+    gtk_widget_set_margin_end(main, 8);
+    gtk_widget_set_margin_top(main, 8);
+    gtk_widget_set_margin_bottom(main, 8);
+    add(main, build_top());
+    add(upper, build_panes());
+    add(upper, build_status());
+    app.split = gtk_paned_new(GTK_ORIENTATION_VERTICAL);
+    gtk_paned_set_start_child(GTK_PANED(app.split), upper);
+    gtk_paned_set_end_child(GTK_PANED(app.split), build_terminal());
+    gtk_paned_set_shrink_start_child(GTK_PANED(app.split), FALSE);
+    gtk_paned_set_shrink_end_child(GTK_PANED(app.split), FALSE);
+    gtk_widget_set_vexpand(app.split, TRUE);
+    add(main, app.split);
+    gtk_window_set_child(app.window, main);
+
+    gtk_window_set_default_size(app.window, setting("width", 1150), setting("height", 950));
+    gtk_paned_set_position(GTK_PANED(app.panes), setting("panes", 500));
+    gtk_paned_set_position(GTK_PANED(app.split), setting("split", 380));
+    if (g_key_file_get_boolean(app.settings, "window", "maximized", NULL))
+        gtk_window_maximize(app.window);
+    gtk_drop_down_set_selected(app.rows, setting("rows", 30) == 24 ? 0 : 1);
+    g_signal_connect(app.rows, "notify::selected", G_CALLBACK(terminal_resized), NULL);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(app.convert), setting("text", 1));
+    apply_look();
+    app.drive_letter = g_key_file_get_string(app.settings, "window", "drive", NULL);
+    g_signal_connect(app.window, "close-request", G_CALLBACK(close_window), NULL);
+
+    char *folder = g_key_file_get_string(app.settings, "window", "folder", NULL);
+    set_folder(folder ? folder : g_get_home_dir());
+    g_free(folder);
+    find_ports();
+    update_buttons();
+}
+
+/* --- the menus ----------------------------------------------------------- */
+
+static void menu_connect(void)
+{
+    if (!app.worker)
+        connect_clicked();
+}
+
+static void menu_disconnect(void)
+{
+    if (app.worker && !app.busy)
+        disconnect_port("Not connected");
+}
+
+static void menu_quit(void) { gtk_window_close(app.window); }
+
+static void startup(GtkApplication *gtk)
+{
+    static const struct { const char *name; GCallback run; } actions[] = {
+        { "connect", G_CALLBACK(menu_connect) }, { "disconnect", G_CALLBACK(menu_disconnect) },
+        { "browse", G_CALLBACK(browse) },        { "quit", G_CALLBACK(menu_quit) },
+        { "look", G_CALLBACK(show_look) },       { "about", G_CALLBACK(about) },
+        { "copy", G_CALLBACK(copy_clicked) },    { "delete", G_CALLBACK(delete_clicked) },
+        { "rename", G_CALLBACK(rename_clicked) }, { "view", G_CALLBACK(view_clicked) },
+        { "newfolder", G_CALLBACK(pc_new_folder) },
+    };
+    for (gsize i = 0; i < G_N_ELEMENTS(actions); i++) {
+        GSimpleAction *a = g_simple_action_new(actions[i].name, NULL);
+        g_signal_connect_swapped(a, "activate", actions[i].run, NULL);
+        g_action_map_add_action(G_ACTION_MAP(gtk), G_ACTION(a));
+        g_object_unref(a);
+    }
+    /* No keyboard shortcuts: every key belongs to the terminal (WordStar uses Ctrl-Q). */
+    GMenu *bar = g_menu_new(), *file = g_menu_new(), *config = g_menu_new(), *help = g_menu_new();
+    GMenu *port = g_menu_new(), *end = g_menu_new();
+    g_menu_append(port, "Connect", "app.connect");
+    g_menu_append(port, "Disconnect", "app.disconnect");
+    g_menu_append(port, "Choose PC folder...", "app.browse");
+    g_menu_append(end, "Quit", "app.quit");
+    g_menu_append_section(file, NULL, G_MENU_MODEL(port));
+    g_menu_append_section(file, NULL, G_MENU_MODEL(end));
+    g_menu_append(config, "Colours and text size...", "app.look");
+    g_menu_append(help, "About PIPLine", "app.about");
+    g_menu_append_submenu(bar, "File", G_MENU_MODEL(file));
+    g_menu_append_submenu(bar, "Config", G_MENU_MODEL(config));
+    g_menu_append_submenu(bar, "About", G_MENU_MODEL(help));
+    gtk_application_set_menubar(gtk, G_MENU_MODEL(bar));
+    g_object_unref(port), g_object_unref(end), g_object_unref(file);
+    g_object_unref(config), g_object_unref(help), g_object_unref(bar);
+}
+
+static void activate(GtkApplication *gtk)
+{
+    /* Starting it a second time shows the window that is already there. */
+    if (!app.window) {
+        build_window(gtk);
+        gtk_window_present(app.window);
+        if (app.port_names[0] && !app.no_connect)
+            connect_clicked();
+    }
+    gtk_window_present(app.window);
+}
+
+int main(int argc, char **argv)
+{
+    static const GOptionEntry options[] = {
+        { "port", 'p', 0, G_OPTION_ARG_FILENAME, &app.port_option, "Use this serial port",
+          "/dev/ttyS0" },
+        { "no-connect", 'n', 0, G_OPTION_ARG_NONE, &app.no_connect,
+          "Do not open the serial port at the start", NULL },
+        { 0 },
+    };
+    GtkApplication *gtk = gtk_application_new(APP_ID, G_APPLICATION_DEFAULT_FLAGS);
+    g_application_add_main_option_entries(G_APPLICATION(gtk), options);
+    g_signal_connect(gtk, "startup", G_CALLBACK(startup), NULL);
+    g_signal_connect(gtk, "activate", G_CALLBACK(activate), NULL);
+    int status = g_application_run(G_APPLICATION(gtk), argc, argv);
+    g_object_unref(gtk);
+    return status;
+}

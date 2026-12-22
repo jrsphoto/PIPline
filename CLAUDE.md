@@ -228,6 +228,29 @@ one per-session temporary folder and then calls the same `copy_rows_to_cpm`,
 session so nothing has to track when an async copy job is finished with a file;
 `temp_clear` empties it on close.
 
+## The two file panels
+
+Both are the same thing. A `Side` holds one panel's kind, its address by kind,
+its widgets and its list; `app.side[2]` holds them and `app.active` names the
+one used last, which `here()` returns. `build_side` makes either one.
+
+Rules that matter:
+
+* A function that touches a panel takes a `Side *`. Signals carry theirs as
+  user data, and a `Job` carries one so it relists the panel it started from.
+* `place_shown` switches the header row, the visible columns and the
+  right-click menu to suit the kind. Call it after changing `kind` by hand.
+* Setting the kind chooser fires its own signal, so `place_shown` guards with
+  `s->filling`.
+* `can_copy` is the single answer to which direction is allowed; both copy
+  buttons and the Copy menu item ask it, and `set_copy_label` names the
+  destination in the button.
+* The colour settings keys are still `pc-*` and `cpm-*`. They mean left and
+  right now, and the Settings window says Left list and Right list. The keys
+  were kept so colours saved before the panels became symmetric survive.
+* A panel saved on a web page reopens on its folder instead. Fetching a page
+  before the window is even up would surprise the user.
+
 ## Threads
 
 Two, and only two.

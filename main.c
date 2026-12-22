@@ -70,10 +70,12 @@ typedef struct {
     GtkMultiSelection *pick;
     GtkWidget *menu;                    /* the right-click menu */
     GtkWidget *bars;                    /* holds the two header rows, one showing */
-    GtkWidget *path, *up, *browse;      /* the folder and page row */
+    GtkWidget *path;                    /* the folder and page row */
     GtkDropDown *drives;                /* the CP/M row */
     GtkWidget *refresh;
     GtkDropDown *kind_pick;             /* what this panel is showing */
+    GtkWidget *box;                     /* the whole panel: header row and list */
+    GtkWidget *up, *browse_b;
     GtkColumnViewColumn *c_size, *c_bytes, *c_date, *c_notes;
     GFileMonitor *watch;
     gboolean filling;                   /* the drive list is being rebuilt, ignore changes */
@@ -382,6 +384,10 @@ static void add(GtkWidget *box, GtkWidget *child) { gtk_box_append(GTK_BOX(box),
 static GtkWidget *button(const char *label, const char *tip, GCallback clicked);
 static void set_url(Side *s, const char *url);
 static void open_in_editor(Row *r);
+static gboolean confirm(const char *title, const char *text, GPtrArray *names, const char *yes);
+static gboolean can_copy(Side *from, Side *to);
+static void save_sides(void);
+static void load_sides(void);
 
 /* --- messages to the user ------------------------------------------------ */
 
@@ -395,6 +401,8 @@ static Side *here(void) { return &app.side[app.active]; }
  * has notes and an exact byte count; a folder has a date and a rounded size; a
  * web page has neither, because the page does not say.
  */
+static void make_menu(Side *s);
+
 static void place_shown(Side *s)
 {
     if (!s->bars)
@@ -409,6 +417,7 @@ static void place_shown(Side *s)
     s->filling = TRUE;
     gtk_drop_down_set_selected(s->kind_pick, s->kind);
     s->filling = FALSE;
+    make_menu(s);
 }
 
 static void complain(const char *text)
@@ -523,6 +532,31 @@ static gboolean any_chosen(GtkMultiSelection *pick)
     return any;
 }
 
+/* What a panel holds, in words, for the copy buttons and the label. */
+static char *place_name(Side *s)
+{
+    if (s->kind == PLACE_CPM) {
+        Drive *d = side_drive(s);
+        return d ? g_strdup_printf("%c:", d->letter) : g_strdup("the machine");
+    }
+    if (s->kind == PLACE_WEB)
+        return g_strdup("the page");
+    char *base = s->folder ? g_path_get_basename(s->folder) : NULL;
+    return base && *base ? base : (g_free(base), g_strdup("this PC"));
+}
+
+/* The copy buttons name where the files would land, so the way is never a guess. */
+static void set_copy_label(GtkWidget *b, Side *from, Side *to, gboolean rightwards)
+{
+    char *where = place_name(to);
+    char *text = rightwards ? g_strdup_printf("Copy to %s  \xe2\x86\x92", where)
+                            : g_strdup_printf("\xe2\x86\x90  Copy to %s", where);
+    gtk_button_set_label(GTK_BUTTON(b), text);
+    gtk_widget_set_sensitive(b, can_copy(from, to));
+    g_free(text);
+    g_free(where);
+}
+
 static void update_buttons(void)
 {
     gboolean ready = app.connected && !app.busy;
@@ -531,13 +565,20 @@ static void update_buttons(void)
     gtk_button_set_label(GTK_BUTTON(app.connect), app.worker ? "Disconnect" : "Connect");
     gtk_widget_set_sensitive(app.connect, !app.busy);
     gtk_widget_set_sensitive(app.takeover, ready);
-    gtk_widget_set_sensitive(app.side[1].refresh, ready);
-    gtk_widget_set_sensitive(GTK_WIDGET(app.side[1].drives), ready);
-    gboolean web = app.side[0].url != NULL;
-    gtk_widget_set_sensitive(app.send, ready && d && !drive_is_rom(d) && any_chosen(app.side[0].pick));
-    gtk_widget_set_sensitive(app.get, ready && d && !web && any_chosen(app.side[1].pick));
-    Row *one = picked_one(app.side[0].pick);
-    gtk_widget_set_sensitive(app.type_in, ready && one && !one->folder);
+    /* A panel's drive controls only matter while that panel shows the machine. */
+    for (int i = 0; i < 2; i++) {
+        Side *p = &app.side[i];
+        gboolean mine = p->kind == PLACE_CPM;
+        gtk_widget_set_sensitive(p->refresh, mine && ready);
+        gtk_widget_set_sensitive(GTK_WIDGET(p->drives), mine && ready);
+        gtk_widget_set_sensitive(GTK_WIDGET(p->kind_pick), !app.busy);
+        gtk_widget_set_sensitive(p->browse_b, !app.busy);
+    }
+    set_copy_label(app.send, &app.side[0], &app.side[1], TRUE);
+    set_copy_label(app.get, &app.side[1], &app.side[0], FALSE);
+    Row *one = picked_one(here()->pick);
+    gtk_widget_set_sensitive(app.type_in,
+                             ready && here()->kind != PLACE_CPM && one && !one->folder);
     gtk_widget_set_visible(app.bar, app.busy);
     gtk_widget_set_visible(app.cancel, app.busy);
 
@@ -555,7 +596,7 @@ static void update_buttons(void)
         gtk_widget_set_sensitive(app.boot_setup, ready);
 
     /* Delete, Rename and View work on the list that was used last. */
-    guint n_pc = picked_count(app.side[0].pick), n_cpm = picked_count(app.side[1].pick);
+    guint n_here = picked_count(here()->pick);
     GPtrArray *files = chosen(here()->pick);
     gboolean locked = FALSE;
     for (guint i = 0; i < files->len; i++)
@@ -564,22 +605,22 @@ static void update_buttons(void)
     if (here()->kind == PLACE_CPM) {
         gboolean writable = ready && d && !drive_is_rom(d) && !locked;
         can_del = writable && files->len;
-        can_ren = writable && files->len == 1 && n_cpm == 1;
-        can_view = ready && d && files->len == 1 && n_cpm == 1;
-        char *text = d ? g_strdup_printf("Selected on %c:", d->letter) : g_strdup("Selected on CP/M");
-        gtk_label_set_text(GTK_LABEL(app.side_label), text);
-        g_free(text);
-    } else if (web) {
+        can_ren = writable && files->len == 1 && n_here == 1;
+        can_view = ready && d && files->len == 1 && n_here == 1;
+    } else if (here()->kind == PLACE_WEB) {
         /* A page can be read, not changed. View fetches a copy first. */
         can_del = can_ren = FALSE;
-        can_view = files->len == 1 && n_pc == 1 && !((Row *)files->pdata[0])->folder;
-        gtk_label_set_text(GTK_LABEL(app.side_label), "Selected on the page");
+        can_view = files->len == 1 && n_here == 1;
     } else {
         can_del = files->len > 0;
-        can_ren = n_pc == 1;
-        can_view = files->len == 1 && n_pc == 1;
-        gtk_label_set_text(GTK_LABEL(app.side_label), "Selected on this PC");
+        can_ren = n_here == 1;
+        can_view = files->len == 1 && n_here == 1;
     }
+    char *mine = place_name(here());
+    char *label = g_strdup_printf("Selected on %s", mine);
+    gtk_label_set_text(GTK_LABEL(app.side_label), label);
+    g_free(label);
+    g_free(mine);
     g_ptr_array_unref(files);
     gtk_widget_set_sensitive(app.del, can_del);
     set_tip(app.del, here()->kind == PLACE_CPM && locked
@@ -587,16 +628,14 @@ static void update_buttons(void)
         : "PC files go to the Trash. CP/M files are erased for good. Key: Delete");
     gtk_widget_set_sensitive(app.ren, can_ren);
     gtk_widget_set_sensitive(app.view, can_view);
-    gboolean can_edit = here()->kind == PLACE_PC && n_pc == 1 && one && !one->folder;
+    gboolean can_edit = here()->kind == PLACE_PC && n_here == 1 && one && !one->folder;
     gtk_widget_set_sensitive(app.edit, can_edit);
     gtk_widget_set_sensitive(app.mkdir, here()->kind == PLACE_PC);
     GActionMap *m = G_ACTION_MAP(g_application_get_default());
     static const char *const names[] = { "delete", "rename", "view", "newfolder", "copy",
                                         "edit" };
     gboolean on[] = { can_del, can_ren, can_view, here()->kind == PLACE_PC,
-                      here()->kind == PLACE_CPM ? gtk_widget_get_sensitive(app.get)
-                                                : gtk_widget_get_sensitive(app.send),
-                      can_edit };
+                      can_copy(here(), &app.side[app.active ? 0 : 1]), can_edit };
     for (int i = 0; i < 6; i++)
         g_simple_action_set_enabled(G_SIMPLE_ACTION(g_action_map_lookup_action(m, names[i])), on[i]);
     g_simple_action_set_enabled(G_SIMPLE_ACTION(g_action_map_lookup_action(m, "connect")),
@@ -1045,7 +1084,10 @@ static void done_copy(Job *j)
 
 static Row *cpm_file(const char *name)
 {
-    GListModel *m = G_LIST_MODEL(app.side[1].files);
+    Side *s = cpm_panel();
+    if (!s)
+        return NULL;
+    GListModel *m = G_LIST_MODEL(s->files);
     for (guint i = 0; i < g_list_model_get_n_items(m); i++) {
         Row *r = g_list_model_get_item(m, i);
         g_object_unref(r);              /* the list still holds it */
@@ -1161,27 +1203,80 @@ static void copy_rows_to_cpm(GPtrArray *rows)
 }
 
 static void web_then_copy(GPtrArray *local);
+static void web_then_land(GPtrArray *local);
 static void fetch_chosen(void (*then)(GPtrArray *local));
+static void fetch_chosen_to(Side *from, const char *dir, void (*then)(GPtrArray *local));
 
-static void copy_to_cpm(void)
+/* A folder or a page into a folder on this PC. */
+static void copy_into_folder(Side *from, Side *to)
 {
-    if (app.side[0].url)
-        fetch_chosen(web_then_copy);
-    else
-        copy_rows_to_cpm(chosen(app.side[0].pick));
+    if (from->kind == PLACE_WEB) {
+        fetch_chosen_to(from, to->folder, web_then_land);
+        return;
+    }
+    GPtrArray *rows = chosen(from->pick);
+    guint over = 0;
+    for (guint i = 0; i < rows->len; i++) {
+        char *dest = g_build_filename(to->folder, ((Row *)rows->pdata[i])->name, NULL);
+        over += g_file_test(dest, G_FILE_TEST_EXISTS) ? 1 : 0;
+        g_free(dest);
+    }
+    gboolean go = TRUE;
+    if (over) {
+        char *text = g_strdup_printf("%u file%s already in %s would be replaced.",
+                                     over, over == 1 ? "" : "s", to->folder);
+        go = confirm("Replace files", text, NULL, "Replace");
+        g_free(text);
+    }
+    int good = 0;
+    GString *bad = g_string_new(NULL);
+    for (guint i = 0; i < rows->len && go; i++) {
+        Row *r = rows->pdata[i];
+        char *dest = g_build_filename(to->folder, r->name, NULL);
+        GFile *a = g_file_new_for_path(r->path), *b = g_file_new_for_path(dest);
+        GError *e = NULL;
+        if (g_file_copy(a, b, G_FILE_COPY_OVERWRITE, NULL, NULL, NULL, &e))
+            good++;
+        else
+            g_string_append_printf(bad, "\n%s: %s", r->name, e->message);
+        g_clear_error(&e);
+        g_object_unref(a);
+        g_object_unref(b);
+        g_free(dest);
+    }
+    g_ptr_array_unref(rows);
+    if (go) {
+        char *text = g_strdup_printf("Copied %d file%s.", good, good == 1 ? "" : "s");
+        say(text);
+        g_free(text);
+    }
+    if (bad->len)
+        complain(bad->str);
+    g_string_free(bad, TRUE);
 }
 
-static void copy_to_pc(void)
+/* From a folder or a page onto a drive. */
+static void copy_to_drive(Side *from)
 {
-    GPtrArray *rows = chosen(app.side[1].pick);
+    if (from->kind == PLACE_WEB)
+        fetch_chosen(web_then_copy);
+    else
+        copy_rows_to_cpm(chosen(from->pick));
+}
+
+/* From a drive into a folder on this PC. */
+static void copy_to_folder(Side *from, Side *to)
+{
+    GPtrArray *rows = chosen(from->pick);
     Job *j = copy_job(run_receive);
+    j->side = from;
     GHashTable *clashes = g_hash_table_new(NULL, NULL);
     GPtrArray *clash_text = g_ptr_array_new_with_free_func(g_free);
     for (guint i = 0; i < rows->len; i++) {
         Item *it = g_new0(Item, 1);
         it->name = g_strdup(((Row *)rows->pdata[i])->name);
         char *pc_name = g_strdelimit(g_strdup(it->name), "/", '-');
-        it->path = g_build_filename(app.side[0].folder, pc_name, NULL);
+        it->path = g_build_filename(to->folder, pc_name, NULL);
         g_free(pc_name);
         g_ptr_array_add(j->items, it);
         if (g_file_test(it->path, G_FILE_TEST_EXISTS)) {
@@ -1350,7 +1445,7 @@ static void show_text(const char *title, GBytes *bytes, gboolean from_cpm)
 
 static void pc_delete(void)
 {
-    GPtrArray *rows = chosen(app.side[0].pick);
+    GPtrArray *rows = chosen(here()->pick);
     if (!rows->len || !confirm("Move to Trash", "Move these files to the Trash?", rows,
                                "Move to Trash")) {
         g_ptr_array_unref(rows);
@@ -1399,7 +1494,7 @@ static void pc_delete(void)
 
 static void pc_rename(void)
 {
-    Row *r = picked_one(app.side[0].pick);
+    Row *r = picked_one(here()->pick);
     if (!r)
         return;
     char *text = g_strdup_printf("New name for %s:", r->name);
@@ -1426,7 +1521,7 @@ static void pc_new_folder(void)
 {
     char *name = ask_name("New folder", "Name for the new folder:", "New folder", "Make it");
     if (name) {
-        char *path = g_build_filename(app.side[0].folder, name, NULL);
+        char *path = g_build_filename(here()->folder, name, NULL);
         if (strchr(name, '/'))
             complain("A name cannot have / in it.");
         else if (g_mkdir(path, 0755) != 0) {
@@ -1461,11 +1556,11 @@ static void web_then_view(GPtrArray *local);
 
 static void pc_view(void)
 {
-    if (app.side[0].url) {
+    if (here()->kind == PLACE_WEB) {
         fetch_chosen(web_then_view);
         return;
     }
-    Row *r = picked_one(app.side[0].pick);
+    Row *r = picked_one(here()->pick);
     if (r)
         view_local(r);
 }
@@ -1511,7 +1606,7 @@ static Job *cpm_job(void (*run)(Job *, Link *), void (*done)(Job *))
 
 static void cpm_delete(void)
 {
-    GPtrArray *rows = chosen(app.side[1].pick);
+    GPtrArray *rows = chosen(here()->pick);
     Drive *d = chosen_drive();
     char *text = d ? g_strdup_printf("Erase these files from %c:? CP/M has no Trash, so they "
                                      "cannot be got back.", d->letter) : NULL;
@@ -1559,7 +1654,7 @@ static void done_rename(Job *j)
 
 static void cpm_rename(void)
 {
-    Row *r = picked_one(app.side[1].pick);
+    Row *r = picked_one(here()->pick);
     if (!r)
         return;
     char *text = g_strdup_printf("New name for %s. Up to 8 letters, a dot, and up to 3 more:",
@@ -1620,7 +1715,7 @@ static void done_view(Job *j)
 
 static void cpm_view(void)
 {
-    GPtrArray *rows = chosen(app.side[1].pick);
+    GPtrArray *rows = chosen(here()->pick);
     if (rows->len == 1 && app.worker && app.connected && !app.busy) {
         Job *j = cpm_job(run_view, done_view);
         j->to = g_strdup(((Row *)rows->pdata[0])->name);
@@ -1637,7 +1732,46 @@ static gboolean on_cpm(void) { return here()->kind == PLACE_CPM; }
 static void delete_clicked(void) { on_cpm() ? cpm_delete() : pc_delete(); }
 static void rename_clicked(void) { on_cpm() ? cpm_rename() : pc_rename(); }
 static void view_clicked(void) { on_cpm() ? cpm_view() : pc_view(); }
-static void copy_clicked(void) { on_cpm() ? copy_to_pc() : copy_to_cpm(); }
+/*
+ * Which ways a copy can go. Nothing can be put on a web page, and a drive to a
+ * drive would mean bringing every file over and sending it back, which is not
+ * written.
+ */
+static gboolean can_copy(Side *from, Side *to)
+{
+    if (from == to || !any_chosen(from->pick) || to->kind == PLACE_WEB)
+        return FALSE;
+    if (from->kind == PLACE_CPM && to->kind == PLACE_CPM)
+        return FALSE;
+    if (to->kind == PLACE_CPM) {
+        Drive *d = side_drive(to);
+        return app.connected && !app.busy && d && !drive_is_rom(d);
+    }
+    if (from->kind == PLACE_CPM)
+        return app.connected && !app.busy && side_drive(from) != NULL;
+    return !app.busy;                   /* a folder or a page into a folder */
+}
+
+static void copy_between(Side *from, Side *to)
+{
+    if (!can_copy(from, to))
+        return;
+    if (to->kind == PLACE_CPM)
+        copy_to_drive(from);
+    else if (from->kind == PLACE_CPM)
+        copy_to_folder(from, to);
+    else
+        copy_into_folder(from, to);     /* a folder or a page into a folder */
+}
+
+static void copy_right(void) { copy_between(&app.side[0], &app.side[1]); }
+static void copy_left(void) { copy_between(&app.side[1], &app.side[0]); }
+
+/* The right-click menu's Copy means away from the panel it was used on. */
+static void copy_clicked(void)
+{
+    copy_between(here(), &app.side[app.active ? 0 : 1]);
+}
 
 static void use_side(gboolean cpm)
 {
@@ -1647,16 +1781,12 @@ static void use_side(gboolean cpm)
     }
 }
 
-static void pc_picked(void)
+static void side_picked(GtkSelectionModel *m, guint at, guint n, gpointer user)
 {
-    if (picked_count(app.side[0].pick))
-        use_side(FALSE);
-}
-
-static void cpm_picked(void)
-{
-    if (picked_count(app.side[1].pick))
-        use_side(TRUE);
+    Side *s = user;
+    (void)m, (void)at, (void)n;
+    if (picked_count(s->pick))
+        use_side(s->which == 1);
 }
 
 /* Right-click: a row that is not selected becomes the only one selected.
@@ -1664,9 +1794,9 @@ static void cpm_picked(void)
 static void right_click(GtkGestureClick *g, int n, double x, double y, gpointer user)
 {
     (void)n;
-    gboolean cpm = GPOINTER_TO_INT(user);
+    Side *s = user;
     GtkWidget *view = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
-    GtkMultiSelection *pick = cpm ? app.side[1].pick : app.side[0].pick;
+    GtkMultiSelection *pick = s->pick;
     GtkWidget *hit = gtk_widget_pick(view, x, y, GTK_PICK_DEFAULT);
     GtkListItem *item = NULL;
     for (GtkWidget *w = hit; w && w != view && !item; w = gtk_widget_get_parent(w))
@@ -1676,38 +1806,50 @@ static void right_click(GtkGestureClick *g, int n, double x, double y, gpointer 
         if (!gtk_selection_model_is_selected(GTK_SELECTION_MODEL(pick), at))
             gtk_selection_model_select_item(GTK_SELECTION_MODEL(pick), at, TRUE);
     }
-    app.active = cpm ? 0 : 1;           /* make use_side update even if nothing changed */
-    use_side(cpm);
-    GtkWidget *menu = cpm ? app.side[1].menu : app.side[0].menu;
+    app.active = s->which == 1 ? 0 : 1;     /* so use_side updates even if nothing changed */
+    use_side(s->which == 1);
+    GtkWidget *menu = s->menu;
     gtk_popover_set_pointing_to(GTK_POPOVER(menu), &(GdkRectangle){ (int)x, (int)y, 1, 1 });
     gtk_popover_popup(GTK_POPOVER(menu));
     gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
 }
 
-static void add_right_click(GtkColumnView *view, gboolean cpm)
+/* The menu says what the panel can do, so it is made again when that changes. */
+static void make_menu(Side *s)
 {
+    gboolean cpm = s->kind == PLACE_CPM, pc = s->kind == PLACE_PC;
     GMenu *m = g_menu_new(), *top = g_menu_new(), *rest = g_menu_new();
-    g_menu_append(top, cpm ? "Copy to PC" : "Copy to CP/M", "app.copy");
+    g_menu_append(top, "Copy", "app.copy");
     g_menu_append(top, "View", "app.view");
-    if (!cpm)
+    if (pc)
         g_menu_append(top, "Edit...", "app.edit");
-    g_menu_append(rest, "Rename...", "app.rename");
-    g_menu_append(rest, cpm ? "Erase..." : "Move to Trash...", "app.delete");
-    if (!cpm)
+    if (pc || cpm) {
+        g_menu_append(rest, "Rename...", "app.rename");
+        g_menu_append(rest, cpm ? "Erase..." : "Move to Trash...", "app.delete");
+    }
+    if (pc)
         g_menu_append(rest, "New folder...", "app.newfolder");
     g_menu_append_section(m, NULL, G_MENU_MODEL(top));
-    g_menu_append_section(m, NULL, G_MENU_MODEL(rest));
-    GtkWidget *pop = gtk_popover_menu_new_from_model(G_MENU_MODEL(m));
-    gtk_widget_set_parent(pop, GTK_WIDGET(view));
-    gtk_popover_set_has_arrow(GTK_POPOVER(pop), FALSE);
-    gtk_widget_set_halign(pop, GTK_ALIGN_START);
-    *(cpm ? &app.side[1].menu : &app.side[0].menu) = pop;
+    if (g_menu_model_get_n_items(G_MENU_MODEL(rest)))
+        g_menu_append_section(m, NULL, G_MENU_MODEL(rest));
+    if (s->menu)
+        gtk_widget_unparent(s->menu);
+    s->menu = gtk_popover_menu_new_from_model(G_MENU_MODEL(m));
+    gtk_widget_set_parent(s->menu, GTK_WIDGET(s->view));
+    gtk_popover_set_has_arrow(GTK_POPOVER(s->menu), FALSE);
+    gtk_widget_set_halign(s->menu, GTK_ALIGN_START);
     g_object_unref(top), g_object_unref(rest), g_object_unref(m);
+}
+
+static void add_right_click(Side *s)
+{
+    GtkColumnView *view = s->view;
+    make_menu(s);
 
     GtkGesture *g = gtk_gesture_click_new();
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(g), GDK_BUTTON_SECONDARY);
     gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(g), GTK_PHASE_CAPTURE);
-    g_signal_connect(g, "pressed", G_CALLBACK(right_click), GINT_TO_POINTER(cpm));
+    g_signal_connect(g, "pressed", G_CALLBACK(right_click), s);
     gtk_widget_add_controller(GTK_WIDGET(view), GTK_EVENT_CONTROLLER(g));
 
     /* The Delete key and F2, while the list has the keyboard. */
@@ -2230,8 +2372,10 @@ static void show_boot_setup(void)
 
 /* The three areas the Config window sets. Lists left empty follow the desktop theme. */
 static const struct { const char *key, *title, *fg, *bg; int size; } areas[] = {
-    { "pc", "This PC list", NULL, NULL, 10 },
-    { "cpm", "CP/M drive list", NULL, NULL, 10 },
+    /* The names pc and cpm are kept so colours saved before the panels became
+     * the same thing are not lost. They mean the left and right lists. */
+    { "pc", "Left list", NULL, NULL, 10 },
+    { "cpm", "Right list", NULL, NULL, 10 },
     { "cmd", "Type to the machine", NULL, NULL, 10 },
     { "term", "Terminal", TERM_FG, TERM_BG, 14 },
 };
@@ -2319,11 +2463,11 @@ static void type_file(void)
 {
     if (!app.connected || app.busy)
         return;
-    if (app.side[0].url) {
+    if (here()->kind == PLACE_WEB) {
         fetch_chosen(web_then_type);
         return;
     }
-    Row *r = picked_one(app.side[0].pick);
+    Row *r = picked_one(here()->pick);
     if (r && !r->folder)
         type_local(r);
 }
@@ -2367,7 +2511,7 @@ static void edit_clicked(void)
 {
     if (here()->kind != PLACE_PC)
         return;
-    Row *r = picked_one(app.side[0].pick);
+    Row *r = picked_one(here()->pick);
     if (r && !r->folder)
         open_in_editor(r);
 }
@@ -2477,6 +2621,7 @@ typedef struct {
     GPtrArray *rows;                    /* what to fetch, addresses in path */
     GPtrArray *local;                   /* the copies that came down */
     guint at;
+    char *dir;                          /* where they land */
     void (*then)(GPtrArray *local);     /* takes the copies */
 } Fetch;
 
@@ -2484,6 +2629,7 @@ static void fetch_free(Fetch *f)
 {
     g_clear_pointer(&f->rows, g_ptr_array_unref);
     g_clear_pointer(&f->local, g_ptr_array_unref);
+    g_free(f->dir);
     g_free(f);
 }
 
@@ -2518,7 +2664,7 @@ static void fetched_one(GPtrArray *items, GBytes *data, GError *e, gpointer user
     Row *src = f->rows->pdata[f->at];
     Row *r = g_object_new(ROW_TYPE, NULL);
     r->name = g_strdup(src->name);
-    r->path = g_build_filename(temp_folder(), src->name, NULL);
+    r->path = g_build_filename(f->dir, src->name, NULL);
     g_ptr_array_add(f->local, r);
     f->at++;
     fetch_next(f);
@@ -2535,7 +2681,7 @@ static void fetch_next(Fetch *f)
         return;
     }
     Row *src = f->rows->pdata[f->at];
-    char *path = g_build_filename(temp_folder(), src->name, NULL);
+    char *path = g_build_filename(f->dir, src->name, NULL);
     GFile *file = g_file_new_for_path(path);
     GError *e = NULL;
     GFileOutputStream *out = g_file_replace(file, NULL, FALSE, G_FILE_CREATE_NONE, NULL, &e);
@@ -2553,18 +2699,19 @@ static void fetch_next(Fetch *f)
     g_object_unref(out);
 }
 
-/* Fetch what is chosen on the page, then hand the copies to then. */
-static void fetch_chosen(void (*then)(GPtrArray *local))
+/* Fetch what is chosen on the page into dir, then hand the copies to then. */
+static void fetch_chosen_to(Side *from, const char *dir, void (*then)(GPtrArray *local))
 {
-    GPtrArray *rows = chosen(app.side[0].pick);
+    GPtrArray *rows = chosen(from->pick);
     for (guint i = rows->len; i-- > 0;)
         if (((Row *)rows->pdata[i])->folder)
             g_ptr_array_remove_index(rows, i);
-    if (!rows->len || !temp_folder()) {
+    if (!rows->len || !dir) {
         g_ptr_array_unref(rows);
         return;
     }
     Fetch *f = g_new0(Fetch, 1);
+    f->dir = g_strdup(dir);
     f->rows = rows;
     f->local = g_ptr_array_new_with_free_func(g_object_unref);
     f->then = then;
@@ -2572,9 +2719,24 @@ static void fetch_chosen(void (*then)(GPtrArray *local))
     fetch_next(f);
 }
 
+/* Into the temporary folder, for something that then wants the bytes. */
+static void fetch_chosen(void (*then)(GPtrArray *local))
+{
+    fetch_chosen_to(here(), temp_folder(), then);
+}
+
 static void web_then_copy(GPtrArray *local)
 {
     copy_rows_to_cpm(local);            /* takes them */
+}
+
+/* Straight into a folder the person picked, so the copies are theirs to keep. */
+static void web_then_land(GPtrArray *local)
+{
+    char *text = g_strdup_printf("Got %u file%s.", local->len, local->len == 1 ? "" : "s");
+    say(text);
+    g_free(text);
+    g_ptr_array_unref(local);
 }
 
 static void web_then_view(GPtrArray *local)
@@ -2711,10 +2873,10 @@ static void save_text(void)
     GtkFileDialog *d = gtk_file_dialog_new();
     gtk_file_dialog_set_title(d, "Save the terminal text");
     gtk_file_dialog_set_initial_name(d, name);
-    GFile *here = g_file_new_for_path(app.side[0].folder);
-    gtk_file_dialog_set_initial_folder(d, here);
+    GFile *where = g_file_new_for_path(here()->folder ? here()->folder : g_get_home_dir());
+    gtk_file_dialog_set_initial_folder(d, where);
     gtk_file_dialog_save(d, app.window, NULL, saved_text, NULL);
-    g_object_unref(here);
+    g_object_unref(where);
     g_object_unref(d);
     g_free(name);
     g_free(stamp);
@@ -3127,41 +3289,122 @@ static GtkWidget *build_loader(void)
     return row;
 }
 
+static void kind_chosen(GObject *o, GParamSpec *ps, gpointer user);
+
+/* Both panels are the same thing, so both are made here. */
+static void build_side(Side *s)
+{
+    s->kind_pick = GTK_DROP_DOWN(gtk_drop_down_new_from_strings(
+        (const char *[]){ "This PC", "A web page", "The machine", NULL }));
+    set_tip(GTK_WIDGET(s->kind_pick), "What this panel shows");
+    g_signal_connect(s->kind_pick, "notify::selected", G_CALLBACK(kind_chosen), s);
+
+    /* A folder or a page: an address box, up one, and Browse. */
+    GtkWidget *files_row = hbox();
+    s->path = gtk_entry_new();
+    gtk_widget_set_hexpand(s->path, TRUE);
+    set_tip(s->path, "A folder on this PC, or a web address starting http:// or https://");
+    g_signal_connect(s->path, "activate", G_CALLBACK(path_entered), s);
+    s->up = gtk_button_new_from_icon_name("go-up-symbolic");
+    set_tip(s->up, "Go up one folder");
+    g_signal_connect(s->up, "clicked", G_CALLBACK(go_up), s);
+    s->browse_b = gtk_button_new_with_label("Browse");
+    set_tip(s->browse_b, "Pick a folder on this PC");
+    g_signal_connect_swapped(s->browse_b, "clicked", G_CALLBACK(browse_side), s);
+    add(files_row, s->path);
+    add(files_row, s->up);
+    add(files_row, s->browse_b);
+
+    /* The machine: which drive, and read it again. */
+    GtkWidget *drive_row = hbox();
+    s->drives = GTK_DROP_DOWN(gtk_drop_down_new(NULL, NULL));
+    gtk_widget_set_hexpand(GTK_WIDGET(s->drives), TRUE);
+    g_signal_connect(s->drives, "notify::selected", G_CALLBACK(drive_chosen), s);
+    s->refresh = gtk_button_new_with_label("Refresh");
+    set_tip(s->refresh, "Read the drive letters and this drive again");
+    g_signal_connect(s->refresh, "clicked", G_CALLBACK(refresh_clicked), s);
+    add(drive_row, GTK_WIDGET(s->drives));
+    add(drive_row, s->refresh);
+
+    s->bars = gtk_stack_new();
+    gtk_stack_add_named(GTK_STACK(s->bars), files_row, "files");
+    gtk_stack_add_named(GTK_STACK(s->bars), drive_row, "drive");
+    gtk_widget_set_hexpand(s->bars, TRUE);
+    GtkWidget *bar = hbox();
+    add(bar, GTK_WIDGET(s->kind_pick));
+    add(bar, s->bars);
+
+    s->view = file_view(&s->files, &s->pick);
+    /* The colour settings still call these pc and cpm, so that colours saved
+     * before the panels became the same thing are not lost. They mean left and
+     * right now, and the Settings window says so. */
+    gtk_widget_set_name(GTK_WIDGET(s->view), s->which ? "cpm-list" : "pc-list");
+    GtkColumnViewColumn *name = add_column(s->view, "Name", COL_NAME, 0);
+    s->c_size = add_column(s->view, "Size", COL_SIZE, 90);
+    s->c_bytes = add_column(s->view, "Bytes", COL_BYTES, 90);
+    s->c_date = add_column(s->view, "Date", COL_DATE, 150);
+    s->c_notes = add_column(s->view, "Notes", COL_NOTES, 130);
+    gtk_column_view_sort_by_column(s->view, name, GTK_SORT_ASCENDING);
+    g_signal_connect(s->view, "activate", G_CALLBACK(side_opened), s);
+    g_signal_connect(s->pick, "selection-changed", G_CALLBACK(side_picked), s);
+    add_right_click(s);
+
+    s->box = vbox();
+    add(s->box, bar);
+    add(s->box, scrolled(s->view));
+}
+
+/* Point a panel at a different sort of place. */
+static void show_place(Side *s, PlaceKind want)
+{
+    s->kind = want;
+    switch (want) {
+    case PLACE_PC:
+        set_folder(s, s->folder ? s->folder : g_get_home_dir());
+        break;
+    case PLACE_WEB:
+        place_shown(s);
+        g_list_store_remove_all(s->files);
+        if (s->url) {
+            set_url(s, s->url);
+        } else {
+            gtk_editable_set_text(GTK_EDITABLE(s->path), "");
+            gtk_widget_grab_focus(s->path);
+            say("Type a web address, such as https://example.com/files/");
+        }
+        break;
+    case PLACE_CPM:
+        place_shown(s);
+        g_list_store_remove_all(s->files);
+        if (app.connected && !app.busy)
+            read_drives(s, FALSE);
+        else
+            say("Connect to the machine first.");
+        break;
+    }
+    update_buttons();
+}
+
+static void kind_chosen(GObject *o, GParamSpec *ps, gpointer user)
+{
+    Side *s = user;
+    (void)o, (void)ps;
+    PlaceKind want = (PlaceKind)gtk_drop_down_get_selected(s->kind_pick);
+    if (!s->filling && want != s->kind)
+        show_place(s, want);
+}
+
 static GtkWidget *build_panes(void)
 {
-    app.side[0].which = 0;
-    app.side[1].which = 1;
-    app.side[0].kind = PLACE_PC;
-    app.side[1].kind = PLACE_CPM;
+    for (int i = 0; i < 2; i++) {
+        app.side[i].which = i;
+        app.side[i].kind = i ? PLACE_CPM : PLACE_PC;
+        build_side(&app.side[i]);
+    }
 
-    /* Left: the PC */
-    GtkWidget *left = vbox(), *bar = hbox();
-    app.side[0].path = gtk_entry_new();
-    gtk_widget_set_hexpand(app.side[0].path, TRUE);
-    g_signal_connect(app.side[0].path, "activate", G_CALLBACK(path_entered), NULL);
-    GtkWidget *up = gtk_button_new_from_icon_name("go-up-symbolic");
-    set_tip(up, "Go up one folder");
-    g_signal_connect(up, "clicked", G_CALLBACK(go_up), NULL);
-    add(bar, gtk_label_new("This PC"));
-    add(bar, app.side[0].path);
-    add(bar, up);
-    add(bar, button("Browse", NULL, G_CALLBACK(browse)));
-    app.side[0].view = file_view(&app.side[0].files, &app.side[0].pick);
-    gtk_widget_set_name(GTK_WIDGET(app.side[0].view), "pc-list");
-    GtkColumnViewColumn *name = add_column(app.side[0].view, "Name", COL_NAME, 0);
-    add_column(app.side[0].view, "Size", COL_SIZE, 90);
-    add_column(app.side[0].view, "Date", COL_DATE, 150);
-    gtk_column_view_sort_by_column(app.side[0].view, name, GTK_SORT_ASCENDING);
-    g_signal_connect(app.side[0].view, "activate", G_CALLBACK(side_opened), NULL);
-    g_signal_connect(app.side[0].pick, "selection-changed", G_CALLBACK(pc_picked), NULL);
-    add_right_click(app.side[0].view, FALSE);
-    add(left, bar);
-    add(left, scrolled(app.side[0].view));
-
-    /* Middle: the copy buttons. Right: the CP/M drive. */
-    GtkWidget *middle = vbox(), *right = vbox();
-    app.send = button("Copy to CP/M  →", NULL, G_CALLBACK(copy_to_cpm));
-    app.get = button("←  Copy to PC", NULL, G_CALLBACK(copy_to_pc));
+    GtkWidget *middle = vbox();
+    app.send = button("Copy  →", NULL, G_CALLBACK(copy_right));
+    app.get = button("←  Copy", NULL, G_CALLBACK(copy_left));
     app.type_in = button("Type the file in  →",
                          "Types a text file into Forth or a BASIC on the machine, one line at a "
                          "time, as if you typed it. Nothing is copied and no drive is used.",
@@ -3174,7 +3417,7 @@ static GtkWidget *build_panes(void)
     gtk_widget_set_margin_top(line, 12);
     gtk_widget_set_margin_bottom(line, 6);
     add(middle, line);
-    app.side_label = gtk_label_new("Selected on this PC");
+    app.side_label = gtk_label_new("");
     gtk_widget_add_css_class(app.side_label, "dim-label");
     set_tip(app.side_label, "These buttons work on the list you used last");
     add(middle, app.side_label);
@@ -3193,33 +3436,14 @@ static GtkWidget *build_panes(void)
     add(middle, app.del);
     add(middle, app.mkdir);
 
-    bar = hbox();
-    app.side[1].drives = GTK_DROP_DOWN(gtk_drop_down_new(NULL, NULL));
-    gtk_widget_set_hexpand(GTK_WIDGET(app.side[1].drives), TRUE);
-    g_signal_connect(app.side[1].drives, "notify::selected", G_CALLBACK(drive_chosen), NULL);
-    app.side[1].refresh = button("Refresh", NULL, G_CALLBACK(refresh_clicked));
-    add(bar, gtk_label_new("CP/M drive"));
-    add(bar, GTK_WIDGET(app.side[1].drives));
-    add(bar, app.side[1].refresh);
-    app.side[1].view = file_view(&app.side[1].files, &app.side[1].pick);
-    gtk_widget_set_name(GTK_WIDGET(app.side[1].view), "cpm-list");
-    name = add_column(app.side[1].view, "Name", COL_NAME, 0);
-    add_column(app.side[1].view, "Size", COL_BYTES, 90);
-    add_column(app.side[1].view, "Notes", COL_NOTES, 130);
-    gtk_column_view_sort_by_column(app.side[1].view, name, GTK_SORT_ASCENDING);
-    g_signal_connect(app.side[1].pick, "selection-changed", G_CALLBACK(cpm_picked), NULL);
-    add_right_click(app.side[1].view, TRUE);
-    add(right, bar);
-    add(right, scrolled(app.side[1].view));
-
     GtkWidget *rest = hbox();
-    gtk_widget_set_hexpand(right, TRUE);
+    gtk_widget_set_hexpand(app.side[1].box, TRUE);
     gtk_widget_set_margin_start(middle, 6);
     add(rest, middle);
-    add(rest, right);
-    gtk_widget_set_margin_end(left, 6);
+    add(rest, app.side[1].box);
+    gtk_widget_set_margin_end(app.side[0].box, 6);
     app.panes = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-    gtk_paned_set_start_child(GTK_PANED(app.panes), left);
+    gtk_paned_set_start_child(GTK_PANED(app.panes), app.side[0].box);
     gtk_paned_set_end_child(GTK_PANED(app.panes), rest);
     gtk_paned_set_shrink_start_child(GTK_PANED(app.panes), FALSE);
     gtk_paned_set_shrink_end_child(GTK_PANED(app.panes), FALSE);
@@ -3757,16 +3981,92 @@ static void save_settings(void)
     g_key_file_set_integer(app.settings, "window", "rows", rows_wanted());
     g_key_file_set_integer(app.settings, "window", "text",
                            gtk_check_button_get_active(GTK_CHECK_BUTTON(app.convert)));
-    g_key_file_set_string(app.settings, "window", "folder", app.side[0].folder);
+    save_sides();
     save_boot_list();
     save_past();
-    if (app.side[1].drive_letter)
-        g_key_file_set_string(app.settings, "window", "drive", app.side[1].drive_letter);
     char *path = settings_path(), *dir = g_path_get_dirname(path);
     g_mkdir_with_parents(dir, 0755);
     g_key_file_save_to_file(app.settings, path, NULL);
     g_free(dir);
     g_free(path);
+}
+
+/*
+ * What each panel was showing. The old settings held one folder and one drive
+ * letter, so a config written before the panels became the same thing still
+ * opens as a folder on the left and the machine on the right.
+ */
+static void save_sides(void)
+{
+    static const char *const kinds[] = { "pc", "web", "cpm" };
+    for (int i = 0; i < 2; i++) {
+        Side *s = &app.side[i];
+        char *key = g_strdup_printf("side%d", i);
+        g_key_file_set_string(app.settings, "window", key, kinds[s->kind]);
+        g_free(key);
+        if (s->folder) {
+            key = g_strdup_printf("side%d-folder", i);
+            g_key_file_set_string(app.settings, "window", key, s->folder);
+            g_free(key);
+        }
+        if (s->url) {
+            key = g_strdup_printf("side%d-url", i);
+            g_key_file_set_string(app.settings, "window", key, s->url);
+            g_free(key);
+        }
+        if (s->drive_letter) {
+            key = g_strdup_printf("side%d-drive", i);
+            g_key_file_set_string(app.settings, "window", key, s->drive_letter);
+            g_free(key);
+        }
+    }
+    /* Kept so that going back to an older PIPLine still finds its folder. */
+    if (app.side[0].folder)
+        g_key_file_set_string(app.settings, "window", "folder", app.side[0].folder);
+}
+
+static char *side_setting(int i, const char *what)
+{
+    char *key = what ? g_strdup_printf("side%d-%s", i, what) : g_strdup_printf("side%d", i);
+    char *v = g_key_file_get_string(app.settings, "window", key, NULL);
+    g_free(key);
+    return v;
+}
+
+static void load_sides(void)
+{
+    char *old_folder = g_key_file_get_string(app.settings, "window", "folder", NULL);
+    char *old_drive = g_key_file_get_string(app.settings, "window", "drive", NULL);
+    for (int i = 0; i < 2; i++) {
+        Side *s = &app.side[i];
+        s->folder = side_setting(i, "folder");
+        s->url = side_setting(i, "url");
+        s->drive_letter = side_setting(i, "drive");
+        if (!s->folder && i == 0 && old_folder)
+            s->folder = g_strdup(old_folder);
+        if (!s->drive_letter && i == 1 && old_drive)
+            s->drive_letter = g_strdup(old_drive);
+        char *kind = side_setting(i, NULL);
+        PlaceKind want = i ? PLACE_CPM : PLACE_PC;
+        if (!g_strcmp0(kind, "pc"))
+            want = PLACE_PC;
+        else if (!g_strcmp0(kind, "web"))
+            want = PLACE_WEB;
+        else if (!g_strcmp0(kind, "cpm"))
+            want = PLACE_CPM;
+        g_free(kind);
+        /* A panel saved on a web page opens on its folder instead: fetching a
+         * page before the window is even up would be a surprise. */
+        if (want == PLACE_WEB)
+            want = PLACE_PC;
+        s->kind = want;
+        if (want == PLACE_PC)
+            set_folder(s, s->folder ? s->folder : g_get_home_dir());
+        else
+            place_shown(s);
+    }
+    g_free(old_folder);
+    g_free(old_drive);
 }
 
 static gboolean close_window(void)
@@ -3841,12 +4141,8 @@ static void build_window(GtkApplication *gtk)
     g_signal_connect(app.rows, "notify::selected", G_CALLBACK(terminal_resized), NULL);
     gtk_check_button_set_active(GTK_CHECK_BUTTON(app.convert), setting("text", 1));
     apply_look();
-    app.side[1].drive_letter = g_key_file_get_string(app.settings, "window", "drive", NULL);
     g_signal_connect(app.window, "close-request", G_CALLBACK(close_window), NULL);
-
-    char *folder = g_key_file_get_string(app.settings, "window", "folder", NULL);
-    set_folder(&app.side[0], folder ? folder : g_get_home_dir());
-    g_free(folder);
+    load_sides();
     find_ports();
     show_boot_list();
     fill_past();

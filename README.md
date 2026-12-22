@@ -3,9 +3,9 @@
 <img src="pipline.png" width="200" alt="PIPLine icon">
 
 A Linux program that copies files to and from a CP/M machine running
-[RomWBW](https://github.com/wwarthen/RomWBW), over the serial console. Your PC
-folder is on the left, a CP/M drive is on the right, and the machine's console
-is in a terminal below.
+[RomWBW](https://github.com/wwarthen/RomWBW), over the serial console. Two file
+panels sit above the machine's console, and each one shows whatever you point
+it at: a folder on this PC, a web page listing, or a drive on the machine.
 
 Nothing has to be installed on the CP/M machine. PIPLine uses the tools that are
 already on the RomWBW ROM disk.
@@ -46,12 +46,24 @@ group (Arch) or the `dialout` group (Debian, Ubuntu).
 
 ## Use it
 
+Each panel has a **Showing** chooser at the left of its bar, and the rest of the
+bar follows it: an address box, up one and Browse for a folder or a page, or the
+drive list and Refresh for the machine. The columns follow too, since a drive
+has notes and an exact byte count while a folder has a date and a rounded size.
+
+The two copy buttons go left to right and right to left, and each one says where
+the files would land, so the direction is never a guess. Every useful pairing
+works: a folder or a page onto a drive, a drive into a folder, a page into a
+folder, and a folder into a folder. Nothing can be put onto a web page, and a
+drive to a drive is not written, since it would mean bringing every file over
+and sending it straight back.
+
 1. Get the machine to a CP/M prompt in the terminal. If the console is on a
    video card, go to the RomWBW `Boot` prompt and press **Move console here**.
    Then start CP/M.
-2. Press **Refresh** and choose the CP/M drive.
-3. Select files and press **Copy to CP/M** or **Copy to PC**. Hold Ctrl or
-   Shift to select more than one.
+2. Set a panel to **The machine**, press **Refresh** and choose the drive.
+3. Select files and press the copy button pointing the way you want. Hold Ctrl
+   or Shift to select more than one.
 
 The line under the buttons says what the machine is doing: at the Boot prompt,
 at a CP/M prompt, in the Monitor, running a ROM program, or busy. It works this
@@ -69,7 +81,7 @@ You can see each CP/M command in the terminal as PIPLine types it.
 * Names that do not fit CP/M are shortened. It shows you the new names first.
 * **Convert text files** changes the line ends in plain text, both ways. It
   does not change programs. Turn it off to get an exact copy.
-* The box above the left list takes a web address as well as a folder. Put in
+* The address box takes a web address as well as a folder. Put in
   something like `https://dxforth.mirrors.minimaltype.com/` and the page is
   listed as if it were a folder, so software can go straight from a mirror to
   the machine without being saved on the PC first.
@@ -82,9 +94,8 @@ You can see each CP/M command in the terminal as PIPLine types it.
   * **Copy to CP/M**, **View** and **Type the file in** all work. Each one
     fetches what it needs into a temporary folder first, and that folder is
     emptied when you close the window.
-  * **Delete**, **Rename** and **New folder** are off, because nothing on a
-    page can be changed, and so is **Copy to PC**, because no folder on this PC
-    is showing to copy into. Put a folder back in the box to get them again.
+  * **Delete**, **Rename** and **New folder** are off while a page is showing,
+    because nothing on a page can be changed.
   * A page does not say how big its files are, so the Size column is empty
     until something is fetched.
 * **Type the file in** sends a text file to Forth or a BASIC the way you would
@@ -169,10 +180,10 @@ You can see each CP/M command in the terminal as PIPLine types it.
   each session. One old log is kept when it passes 4 MB. Useful for a fault
   that happened an hour ago.
 * **Config > Settings** sets the text colour, background and text
-  size of each file list, of the row the command box sits on, and of the
-  terminal. The command box row follows the desktop theme until you set it, so
-  on a light theme it is a pale strip above the black screen. Give it the same
-  colours as the terminal to make the whole pane one piece. With **Fit the terminal text to
+  size of the left list, the right list, the row the command box sits on, and
+  the terminal. The command box row follows the desktop theme until you set it,
+  so on a light theme it is a pale strip above the black screen. Give it the
+  same colours as the terminal to make the whole pane one piece. With **Fit the terminal text to
   the pane** ticked, the terminal uses the largest text that shows the whole
   screen. Untick it to choose a size. The terminal then fills the pane, like any
   terminal, with as many columns and lines as fit. The size it has now is shown

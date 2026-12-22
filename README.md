@@ -110,6 +110,12 @@ You can see each CP/M command in the terminal as PIPLine types it.
   some network drives, it asks again before it deletes them for good. On CP/M
   it uses ERA, and CP/M has no Trash, so it asks first. It cannot erase or
   rename read only files, or anything on the ROM disk.
+* **Edit** opens a file on this PC in an editor, and so does a double-click on
+  it. **Settings** can name the program, such as `gedit` or `kate`, with the
+  file name put after it. Left empty, the desktop decides, the way it would if
+  you opened the file from a file manager. It is for files on this PC only: a
+  copy fetched from a page is thrown away when you close the window, and a CP/M
+  file would have to come over and go back again.
 * **View** shows a text file in a window, or a hex dump for a program. A CP/M
   file is read over the serial port to do this, but it is not saved on the PC.
 * CP/M stores files in 128-byte blocks, so a program that comes back can be up
@@ -162,7 +168,7 @@ You can see each CP/M command in the terminal as PIPLine types it.
   sends to `~/.local/state/rcbus/pipline.log` as it arrives, with a line for
   each session. One old log is kept when it passes 4 MB. Useful for a fault
   that happened an hour ago.
-* **Config > Colours and text size** sets the text colour, background and text
+* **Config > Settings** sets the text colour, background and text
   size of each file list, of the row the command box sits on, and of the
   terminal. The command box row follows the desktop theme until you set it, so
   on a light theme it is a pale strip above the black screen. Give it the same
@@ -172,7 +178,8 @@ You can see each CP/M command in the terminal as PIPLine types it.
   terminal, with as many columns and lines as fit. The size it has now is shown
   at the top right, next to the lines choice. **Defaults** puts everything back.
 * **Show tooltips** in the same window turns the notes that come up over
-  buttons on and off.
+  buttons on and off. That window is also where the terminal log and the editor
+  are set.
 * The menus have no keyboard shortcuts, because every key goes to the machine.
   WordStar uses Ctrl+Q, for one.
 

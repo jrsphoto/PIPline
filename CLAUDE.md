@@ -274,7 +274,9 @@ indexes straight into it. Adding an area means extending the loops in
 `show_look` and `fill_look` and moving the fixed grid rows of the tick boxes
 below them. Written on close by
 `save_settings`. New settings go in the same file, and anything user-visible
-gets a control in the Config window built by `show_look`.
+gets a control in the Settings window built by `show_look`. That window is
+titled Settings, not Colours and text size, because it also holds the tooltips
+tick, the terminal log tick and the editor box.
 
 ## Style
 

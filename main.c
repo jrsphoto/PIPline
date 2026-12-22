@@ -94,7 +94,7 @@ static struct {
     GtkWindow *window;
     GtkDropDown *ports, *drives, *rows;
     GtkWidget *connect, *takeover, *convert, *path, *refresh, *send, *get, *cancel, *bar, *status;
-    GtkWidget *side_label, *del, *ren, *view, *mkdir, *pc_menu, *cpm_menu, *type_in;
+    GtkWidget *side_label, *del, *ren, *view, *edit, *mkdir, *pc_menu, *cpm_menu, *type_in;
     gboolean cpm_side;                  /* Delete, Rename and View work on the CP/M list */
     GtkWidget *panes, *split, *term_area, *term, *term_size;
     GtkColumnView *pc_view, *cpm_view;
@@ -354,6 +354,7 @@ static GtkWidget *vbox(void) { return gtk_box_new(GTK_ORIENTATION_VERTICAL, 6); 
 static void add(GtkWidget *box, GtkWidget *child) { gtk_box_append(GTK_BOX(box), child); }
 static GtkWidget *button(const char *label, const char *tip, GCallback clicked);
 static void set_url(const char *url);
+static void open_in_editor(Row *r);
 
 /* --- messages to the user ------------------------------------------------ */
 
@@ -522,13 +523,17 @@ static void update_buttons(void)
         : "PC files go to the Trash. CP/M files are erased for good. Key: Delete");
     gtk_widget_set_sensitive(app.ren, can_ren);
     gtk_widget_set_sensitive(app.view, can_view);
+    gboolean can_edit = !app.cpm_side && !web && n_pc == 1 && one && !one->folder;
+    gtk_widget_set_sensitive(app.edit, can_edit);
     gtk_widget_set_sensitive(app.mkdir, !app.cpm_side && !web);
     GActionMap *m = G_ACTION_MAP(g_application_get_default());
-    static const char *const names[] = { "delete", "rename", "view", "newfolder", "copy" };
+    static const char *const names[] = { "delete", "rename", "view", "newfolder", "copy",
+                                        "edit" };
     gboolean on[] = { can_del, can_ren, can_view, !app.cpm_side && !web,
                       app.cpm_side ? gtk_widget_get_sensitive(app.get)
-                                   : gtk_widget_get_sensitive(app.send) };
-    for (int i = 0; i < 5; i++)
+                                   : gtk_widget_get_sensitive(app.send),
+                      can_edit };
+    for (int i = 0; i < 6; i++)
         g_simple_action_set_enabled(G_SIMPLE_ACTION(g_action_map_lookup_action(m, names[i])), on[i]);
     g_simple_action_set_enabled(G_SIMPLE_ACTION(g_action_map_lookup_action(m, "connect")),
                                 !app.worker && !app.busy);
@@ -671,6 +676,8 @@ static void pc_opened(GtkColumnView *view, guint position, gpointer user)
     Row *r = g_list_model_get_item(G_LIST_MODEL(app.pc_pick), position);
     if (r && r->folder)
         app.url ? set_url(r->path) : set_folder(r->path);
+    else if (r && !app.url)
+        open_in_editor(r);
     g_clear_object(&r);
 }
 
@@ -1580,6 +1587,8 @@ static void add_right_click(GtkColumnView *view, gboolean cpm)
     GMenu *m = g_menu_new(), *top = g_menu_new(), *rest = g_menu_new();
     g_menu_append(top, cpm ? "Copy to PC" : "Copy to CP/M", "app.copy");
     g_menu_append(top, "View", "app.view");
+    if (!cpm)
+        g_menu_append(top, "Edit...", "app.edit");
     g_menu_append(rest, "Rename...", "app.rename");
     g_menu_append(rest, cpm ? "Erase..." : "Move to Trash...", "app.delete");
     if (!cpm)
@@ -2215,6 +2224,50 @@ static void type_file(void)
     Row *r = picked_one(app.pc_pick);
     if (r && !r->folder)
         type_local(r);
+}
+
+/* --- opening a file in an editor ----------------------------------------- */
+
+/*
+ * Whatever the desktop uses for that kind of file, unless a program is named in
+ * Settings. The desktop's own choice means this needs no setting at all, and it
+ * is the part that would still work on a Mac.
+ */
+static void open_in_editor(Row *r)
+{
+    char *cmd = g_key_file_get_string(app.settings, "window", "editor", NULL);
+    GError *e = NULL;
+    gboolean ok;
+    if (cmd && *g_strstrip(cmd)) {
+        char *quoted = g_shell_quote(r->path);
+        char *line = g_strdup_printf("%s %s", cmd, quoted);
+        ok = g_spawn_command_line_async(line, &e);
+        g_free(line);
+        g_free(quoted);
+    } else {
+        char *uri = g_filename_to_uri(r->path, NULL, &e);
+        ok = uri && g_app_info_launch_default_for_uri(uri, NULL, &e);
+        g_free(uri);
+    }
+    if (!ok) {
+        char *text = g_strdup_printf("Cannot open %s: %s", r->name,
+                                     e ? e->message : "no program would take it");
+        complain(text);
+        g_free(text);
+    }
+    g_clear_error(&e);
+    g_free(cmd);
+}
+
+/* Only a file on this PC. A fetched copy of a web file is thrown away, and a
+ * CP/M file would have to come over and go back, which is its own job. */
+static void edit_clicked(void)
+{
+    if (app.url || app.cpm_side)
+        return;
+    Row *r = picked_one(app.pc_pick);
+    if (r && !r->folder)
+        open_in_editor(r);
 }
 
 /* --- a web page in the left panel ---------------------------------------- */
@@ -3017,11 +3070,15 @@ static GtkWidget *build_panes(void)
     add(middle, app.side_label);
     app.view = button("View", "Shows a file as text, or in hex if it is a program",
                       G_CALLBACK(view_clicked));
+    app.edit = button("Edit...", "Opens a file on this PC in your editor. Settings can name "
+                                 "which program; otherwise the desktop decides.",
+                      G_CALLBACK(edit_clicked));
     app.ren = button("Rename...", "Gives one file a new name. Key: F2", G_CALLBACK(rename_clicked));
     app.del = button("Delete...", "PC files go to the Trash. CP/M files are erased for good. "
                                   "Key: Delete", G_CALLBACK(delete_clicked));
     app.mkdir = button("New folder...", "Makes a folder on this PC", G_CALLBACK(pc_new_folder));
     add(middle, app.view);
+    add(middle, app.edit);
     add(middle, app.ren);
     add(middle, app.del);
     add(middle, app.mkdir);
@@ -3444,6 +3501,14 @@ static void look_defaults(void)
     fill_look();
 }
 
+/* Empty means the desktop decides. A name here wins, with the file after it. */
+static void editor_changed(GtkEditable *e)
+{
+    char *text = g_strstrip(g_strdup(gtk_editable_get_text(e)));
+    g_key_file_set_string(app.settings, "window", "editor", text);
+    g_free(text);
+}
+
 static void tips_toggled(GtkCheckButton *b)
 {
     show_tips(gtk_check_button_get_active(b));
@@ -3467,7 +3532,7 @@ static void show_look(void)
     }
     GtkWidget *win = gtk_window_new();
     app.look_window = win;
-    gtk_window_set_title(GTK_WINDOW(win), "Colours and text size");
+    gtk_window_set_title(GTK_WINDOW(win), "Settings");
     gtk_window_set_transient_for(GTK_WINDOW(win), app.window);
     gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
     gtk_window_set_hide_on_close(GTK_WINDOW(win), TRUE);
@@ -3517,6 +3582,19 @@ static void show_look(void)
     g_free(where);
     g_signal_connect(keep, "toggled", G_CALLBACK(log_toggled), NULL);
     gtk_grid_attach(GTK_GRID(grid), keep, 1, 7, 3, 1);
+
+    GtkWidget *who = gtk_label_new("Editor");
+    gtk_label_set_xalign(GTK_LABEL(who), 0);
+    gtk_grid_attach(GTK_GRID(grid), who, 0, 8, 1, 1);
+    GtkWidget *editor = gtk_entry_new();
+    char *named = g_key_file_get_string(app.settings, "window", "editor", NULL);
+    gtk_editable_set_text(GTK_EDITABLE(editor), named ? named : "");
+    g_free(named);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(editor), "whatever the desktop uses");
+    set_tip(editor, "The program Edit opens a file with, such as gedit or kate. The file name "
+                    "goes after it. Leave it empty to let the desktop choose.");
+    g_signal_connect(editor, "changed", G_CALLBACK(editor_changed), NULL);
+    gtk_grid_attach(GTK_GRID(grid), editor, 1, 8, 3, 1);
 
     GtkWidget *buttons = hbox(), *gap = hbox();
     gtk_widget_set_hexpand(gap, TRUE);
@@ -3691,6 +3769,7 @@ static void startup(GtkApplication *gtk)
         { "rename", G_CALLBACK(rename_clicked) }, { "view", G_CALLBACK(view_clicked) },
         { "newfolder", G_CALLBACK(pc_new_folder) },
         { "bootsetup", G_CALLBACK(show_boot_setup) },
+        { "edit", G_CALLBACK(edit_clicked) },
     };
     for (gsize i = 0; i < G_N_ELEMENTS(actions); i++) {
         GSimpleAction *a = g_simple_action_new(actions[i].name, NULL);
@@ -3709,7 +3788,7 @@ static void startup(GtkApplication *gtk)
     g_menu_append_section(file, NULL, G_MENU_MODEL(port));
     g_menu_append_section(file, NULL, G_MENU_MODEL(end));
     g_menu_append(config, "Boot choices...", "app.bootsetup");
-    g_menu_append(config, "Colours and text size...", "app.look");
+    g_menu_append(config, "Settings...", "app.look");
     g_menu_append(help, "About PIPLine", "app.about");
     g_menu_append_submenu(bar, "File", G_MENU_MODEL(file));
     g_menu_append_submenu(bar, "Config", G_MENU_MODEL(config));

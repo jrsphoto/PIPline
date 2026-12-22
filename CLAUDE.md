@@ -150,6 +150,18 @@ copy and the error message says where it is. Keep that ordering if you touch it.
 * The machine sends the PC character set, VTE wants UTF-8; `terminal_show`
   converts.
 
+### Typing one line
+
+`link_run` sends a line wherever the machine currently is. At a CP/M prompt it
+goes through `command()`, which also turns a Bdos error into a message;
+anywhere else there is no error wording to match, so it uses `settle()` and
+waits for quiet plus a nameable `Where`. It refuses on `WHERE_BUSY` and
+`WHERE_UNKNOWN`, and always marks the drive letters stale, since `ASSIGN` is
+one of the things a user may well type.
+
+Nothing here is unit tested: it needs a live `Link`, and the parsing it leans on
+is covered by the `link_classify` cases.
+
 ## Threads
 
 Two, and only two.
@@ -181,8 +193,9 @@ the port.
 
 `$XDG_CONFIG_HOME/rcbus/pipline.conf`, a GKeyFile with a `window` group (sizes,
 pane positions, last folder, last drive, tooltips), a `look` group (per area
-fg, bg, size, and the terminal `fit` flag), and a `boot` group whose `targets`
-is a string list of `command|name|answer`. Written on close by
+fg, bg, size, and the terminal `fit` flag), a `boot` group whose `targets` is a
+string list of `command|name|answer`, and a `command` group whose `past` is the
+last 50 lines typed at the machine, newest first. Written on close by
 `save_settings`. New settings go in the same file, and anything user-visible
 gets a control in the Config window built by `show_look`.
 

@@ -83,6 +83,15 @@ You can see each CP/M command in the terminal as PIPLine types it.
 * It works in the user area that the prompt is in, normally 0.
 * In the terminal, Ctrl+Shift+C copies, Ctrl+Shift+V pastes, and Shift+Page Up
   scrolls back.
+* **Type to the machine**, above the terminal, sends one line and waits for the
+  machine to come back. It goes wherever the machine is, not only to CP/M, so
+  it works at the Boot prompt and in Forth, a BASIC or the Monitor. Up and down
+  go back through the lines you typed before, and the button next to the box
+  lists them. They are kept between sessions. After a line that worked, the
+  CP/M list is read again, in case the line made or erased a file.
+  * A line that starts a program which then waits for input will sit there until
+    the wait runs out. Press **Cancel**. The program is still running on the
+    machine afterwards, and the **Machine** line says so.
 * **Boot to** and **Boot** start something else on the machine. PIPLine first
   gets it to the Boot prompt, then types your choice. It asks before it does
   anything, because everything running on the machine stops and the CP/M drive

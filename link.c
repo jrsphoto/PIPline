@@ -1415,11 +1415,11 @@ gboolean link_rename(Link *l, const Drive *d, const char *from, const char *to, 
  * Wait until the machine stops printing and is somewhere that can be named.
  * Booting prints a lot, so this waits for quiet rather than for one pattern.
  */
-static gboolean settle(Link *l, double seconds, GError **error)
+static gboolean settle(Link *l, GString *out, double seconds, GError **error)
 {
     double end = now() + seconds, last = now();
     while (carry_on(l, error)) {
-        if (read_text(l, NULL)) {
+        if (read_text(l, out)) {
             last = now();
         } else if (now() - last > 0.3) {
             Where w = link_where(l);
@@ -1564,13 +1564,53 @@ gboolean link_boot_go(Link *l, const BootItem *b, GError **error)
     enter(l, cmd);
     g_free(cmd);
     l->stale = TRUE;                /* the drive letters move with the slice */
-    if (!settle(l, 60, error))
+    if (!settle(l, NULL, 60, error))
         return FALSE;
     /* Fuzix then asks which partition holds the files. */
     if (b->answer && *b->answer && link_where(l) == WHERE_BOOTDEV) {
         enter(l, b->answer);
-        if (!settle(l, 60, error))
+        if (!settle(l, NULL, 60, error))
             return FALSE;
     }
     return TRUE;
+}
+
+/* --- running one line ---------------------------------------------------- */
+
+/*
+ * Type one line where the machine is now, and give back what it printed.
+ *
+ * At a CP/M prompt this goes through command(), which also turns a Bdos error
+ * into a message. In Forth, a BASIC, the Monitor or the loader there is no
+ * error wording to look for, so it waits for the machine to go quiet and come
+ * back to a prompt it knows.
+ *
+ * A line that starts a program which then waits for input will sit here until
+ * the wait runs out. Cancel stops the waiting, and the program is still running
+ * on the machine afterwards, which link_where will say.
+ */
+char *link_run(Link *l, const char *text, GError **error)
+{
+    read_text(l, NULL);
+    Where w = link_where(l);
+    if (w == WHERE_BUSY) {
+        FAIL(error, "The machine is in the middle of something. Wait for it to finish, or clear "
+                    "the line you started in the terminal, then try again.");
+        return NULL;
+    }
+    if (w == WHERE_UNKNOWN) {
+        FAIL(error, "Nothing has come from the machine yet, so PIPLine cannot tell what would "
+                    "read the line. Press Return in the terminal first.");
+        return NULL;
+    }
+    /* Anything typed can move the drive letters, ASSIGN most of all. */
+    l->stale = TRUE;
+    if (w == WHERE_CPM)
+        return command(l, 60, error, "%s", text);
+    enter(l, text);
+    GString *out = g_string_new(NULL);
+    gboolean ok = settle(l, out, 60, error);
+    char *clean = ok ? strip_ansi(out->str) : NULL;
+    g_string_free(out, TRUE);
+    return clean;
 }

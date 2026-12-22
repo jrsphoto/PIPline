@@ -105,6 +105,9 @@ GPtrArray *link_boot_help(Link *l, GError **error);
 GPtrArray *link_boot_slices(Link *l, GError **error);
 gboolean link_boot_go(Link *l, const BootItem *b, GError **error);
 
+/* One line, typed wherever the machine is now. Gives back what it printed. */
+char *link_run(Link *l, const char *text, GError **error);
+
 /* Jobs. Each one wants the machine at a CP/M prompt. */
 GPtrArray *link_read_drives(Link *l, GError **error);
 gboolean link_check_drive(Link *l, const Drive *d, GError **error);

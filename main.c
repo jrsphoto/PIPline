@@ -70,6 +70,7 @@ struct Job {
     GString *bad;
     Worker *worker;                     /* these two are for on_progress */
     char *label;
+    char *line;                         /* one line to type at the machine */
     BootItem *boot;                     /* what to start */
     GPtrArray *found;                   /* what the loader says it can start */
 };
@@ -111,6 +112,10 @@ static struct {
     GtkCssProvider *look_css;
     GtkWidget *look_window;
     gboolean filling_look;
+    /* the command box */
+    GtkWidget *cmd, *cmd_go, *past_button, *past_rows;
+    GPtrArray *past;                    /* lines typed before, newest first */
+    int past_at;                        /* where up and down have walked to */
     /* the loader */
     GtkDropDown *boots;
     GtkWidget *boot_go, *boot_setup, *where_label;
@@ -161,6 +166,7 @@ static void job_free(Job *j)
     g_clear_pointer(&j->drives, g_ptr_array_unref);
     g_clear_pointer(&j->files, g_ptr_array_unref);
     g_clear_pointer(&j->items, g_ptr_array_unref);
+    g_free(j->line);
     g_clear_pointer(&j->boot, boot_item_free);
     g_clear_pointer(&j->found, g_ptr_array_unref);
     g_string_free(j->bad, TRUE);
@@ -455,6 +461,8 @@ static void update_buttons(void)
                                 : g_strdup("Not connected");
     gtk_label_set_text(GTK_LABEL(app.where_label), where);
     g_free(where);
+    gtk_widget_set_sensitive(app.cmd, ready);
+    gtk_widget_set_sensitive(app.cmd_go, ready);
     gboolean have_targets = app.boot_list && app.boot_list->len > 0;
     gtk_widget_set_sensitive(GTK_WIDGET(app.boots), have_targets);
     gtk_widget_set_sensitive(app.boot_go, ready && have_targets);
@@ -2589,6 +2597,170 @@ static GtkWidget *build_status(void)
     return line;
 }
 
+/* --- the command box ----------------------------------------------------- */
+
+#define PAST_MAX 50             /* lines kept, newest first */
+
+static void load_past(void)
+{
+    app.past = g_ptr_array_new_with_free_func(g_free);
+    char **saved = g_key_file_get_string_list(app.settings, "command", "past", NULL, NULL);
+    for (char **p = saved; p && *p && app.past->len < PAST_MAX; p++)
+        g_ptr_array_add(app.past, g_strdup(*p));
+    g_strfreev(saved);
+}
+
+static void save_past(void)
+{
+    if (!app.past)
+        return;
+    g_key_file_set_string_list(app.settings, "command", "past",
+                               (const char *const *)app.past->pdata, app.past->len);
+}
+
+static void fill_past(void);
+
+/* Newest first, and only once in the list. */
+static void remember(const char *text)
+{
+    for (guint i = 0; i < app.past->len; i++)
+        if (!strcmp(app.past->pdata[i], text)) {
+            g_ptr_array_remove_index(app.past, i);
+            break;
+        }
+    g_ptr_array_insert(app.past, 0, g_strdup(text));
+    if (app.past->len > PAST_MAX)
+        g_ptr_array_remove_index(app.past, app.past->len - 1);
+    save_past();
+    fill_past();
+}
+
+static void run_cmd(Job *j, Link *l)
+{
+    char *out = link_run(l, j->line, &j->error);
+    g_free(out);
+}
+
+static void done_cmd(Job *j)
+{
+    if (j->error) {
+        complain(j->error->message);
+        return;
+    }
+    say("Done.");
+    /* The line may have made or erased files, so the CP/M list is read again. */
+    if (app.where == WHERE_CPM && chosen_drive())
+        drive_chosen();
+}
+
+static void cmd_entered(void)
+{
+    char *text = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(app.cmd))));
+    if (!*text || !app.connected || app.busy) {
+        g_free(text);
+        return;
+    }
+    remember(text);
+    app.past_at = -1;
+    gtk_editable_set_text(GTK_EDITABLE(app.cmd), "");
+    Job *j = job_new(run_cmd, done_cmd);
+    j->line = g_steal_pointer(&text);
+    char *message = g_strdup_printf("Running %s", j->line);
+    start(message, j);
+    g_free(message);
+}
+
+/* Up and down walk back through the lines already typed, like a shell. */
+static gboolean cmd_key(GtkEventControllerKey *c, guint key, guint code, GdkModifierType state,
+                        gpointer user)
+{
+    (void)c, (void)code, (void)state, (void)user;
+    if (key != GDK_KEY_Up && key != GDK_KEY_Down)
+        return FALSE;
+    if (!app.past->len)
+        return TRUE;
+    int at = app.past_at + (key == GDK_KEY_Up ? 1 : -1);
+    app.past_at = CLAMP(at, -1, (int)app.past->len - 1);
+    gtk_editable_set_text(GTK_EDITABLE(app.cmd),
+                          app.past_at < 0 ? "" : app.past->pdata[app.past_at]);
+    gtk_editable_set_position(GTK_EDITABLE(app.cmd), -1);
+    return TRUE;
+}
+
+static void past_chosen(GtkListBox *list, GtkListBoxRow *row)
+{
+    (void)list;
+    if (!row)
+        return;
+    int at = gtk_list_box_row_get_index(row);
+    if (at >= 0 && at < (int)app.past->len) {
+        gtk_editable_set_text(GTK_EDITABLE(app.cmd), app.past->pdata[at]);
+        gtk_editable_set_position(GTK_EDITABLE(app.cmd), -1);
+        app.past_at = at;
+    }
+    gtk_menu_button_popdown(GTK_MENU_BUTTON(app.past_button));
+    gtk_widget_grab_focus(app.cmd);
+}
+
+static void fill_past(void)
+{
+    if (!app.past_rows)
+        return;
+    GtkWidget *child;
+    while ((child = gtk_widget_get_first_child(app.past_rows)))
+        gtk_list_box_remove(GTK_LIST_BOX(app.past_rows), child);
+    for (guint i = 0; i < app.past->len; i++) {
+        GtkWidget *row = gtk_label_new(app.past->pdata[i]);
+        gtk_label_set_xalign(GTK_LABEL(row), 0);
+        gtk_widget_set_margin_start(row, 8);
+        gtk_widget_set_margin_end(row, 8);
+        gtk_widget_set_margin_top(row, 3);
+        gtk_widget_set_margin_bottom(row, 3);
+        gtk_list_box_append(GTK_LIST_BOX(app.past_rows), row);
+    }
+    gtk_widget_set_sensitive(app.past_button, app.past->len > 0);
+}
+
+/* A line typed here goes wherever the machine is, not only to CP/M. */
+static GtkWidget *build_command(void)
+{
+    GtkWidget *row = hbox();
+    app.cmd = gtk_entry_new();
+    gtk_widget_set_hexpand(app.cmd, TRUE);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app.cmd), "A line for the machine");
+    set_tip(app.cmd, "Typed one key at a time, the way PIPLine types its own commands, then it "
+                     "waits for the machine to come back. Up and down go through the lines you "
+                     "typed before.");
+    g_signal_connect(app.cmd, "activate", G_CALLBACK(cmd_entered), NULL);
+    GtkEventController *keys = gtk_event_controller_key_new();
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(cmd_key), NULL);
+    gtk_widget_add_controller(app.cmd, keys);
+
+    app.past_rows = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(app.past_rows), GTK_SELECTION_NONE);
+    g_signal_connect(app.past_rows, "row-activated", G_CALLBACK(past_chosen), NULL);
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), app.past_rows);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER,
+                                   GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_size_request(scroll, 300, 240);
+    GtkWidget *pop = gtk_popover_new();
+    gtk_popover_set_child(GTK_POPOVER(pop), scroll);
+    app.past_button = gtk_menu_button_new();
+    gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(app.past_button), "document-open-recent-symbolic");
+    gtk_menu_button_set_popover(GTK_MENU_BUTTON(app.past_button), pop);
+    set_tip(app.past_button, "Lines you typed before");
+
+    app.cmd_go = button("Send", "Sends the line to the machine. Key: Return", G_CALLBACK(cmd_entered));
+    add(row, gtk_label_new("Type to the machine:"));
+    add(row, app.cmd);
+    add(row, app.past_button);
+    add(row, app.cmd_go);
+    for (GtkWidget *w = gtk_widget_get_first_child(row); w; w = gtk_widget_get_next_sibling(w))
+        gtk_widget_set_valign(w, GTK_ALIGN_CENTER);
+    return row;
+}
+
 static GtkWidget *build_terminal(void)
 {
     static const char *const colours[16] = {
@@ -2628,7 +2800,11 @@ static GtkWidget *build_terminal(void)
     add(box, over);
     add(box, gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL,
                                gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(t))));
-    return box;
+    gtk_widget_set_vexpand(box, TRUE);
+    GtkWidget *pane = vbox();
+    add(pane, build_command());
+    add(pane, box);
+    return pane;
 }
 
 /* Puts the [look] settings on the screen. */
@@ -2848,6 +3024,7 @@ static void save_settings(void)
                            gtk_check_button_get_active(GTK_CHECK_BUTTON(app.convert)));
     g_key_file_set_string(app.settings, "window", "folder", app.folder);
     save_boot_list();
+    save_past();
     if (app.drive_letter)
         g_key_file_set_string(app.settings, "window", "drive", app.drive_letter);
     char *path = settings_path(), *dir = g_path_get_dirname(path);
@@ -2869,6 +3046,7 @@ static gboolean close_window(void)
     g_clear_handle_id(&app.fit_timer, g_source_remove);
     g_clear_object(&app.watch);
     g_clear_pointer(&app.boot_list, g_ptr_array_unref);
+    g_clear_pointer(&app.past, g_ptr_array_unref);
     g_clear_pointer(&app.where_app, g_free);
     return FALSE;
 }
@@ -2884,6 +3062,7 @@ static void build_window(GtkApplication *gtk)
     g_clear_error(&no);
 
     load_boot_list();
+    load_past();
 
     app.look_css = gtk_css_provider_new();
     gtk_style_context_add_provider_for_display(gdk_display_get_default(),
@@ -2929,6 +3108,7 @@ static void build_window(GtkApplication *gtk)
     g_free(folder);
     find_ports();
     show_boot_list();
+    fill_past();
     update_buttons();
 }
 

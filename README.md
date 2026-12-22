@@ -89,9 +89,14 @@ You can see each CP/M command in the terminal as PIPLine types it.
   go back through the lines you typed before, and the button next to the box
   lists them. They are kept between sessions. After a line that worked, the
   CP/M list is read again, in case the line made or erased a file.
-  * A line that starts a program which then waits for input will sit there until
-    the wait runs out. Press **Cancel**. The program is still running on the
-    machine afterwards, and the **Machine** line says so.
+  * A line can start a program rather than finish, as `C:XDEMO` does. The
+    terminal keeps the keyboard while PIPLine waits, so answer the program
+    there and the prompt comes back by itself. After a couple of seconds the
+    keyboard moves to the terminal for you and the message says so.
+    **Cancel** stops PIPLine waiting; it does not stop the program.
+  * It never sends a carriage return to hurry the machine along. PIPLine does
+    that for its own commands, where it knows what is listening, but a key
+    pushed into a program it did not start could do anything.
 * **Boot to** and **Boot** start something else on the machine. PIPLine first
   gets it to the Boot prompt, then types your choice. It asks before it does
   anything, because everything running on the machine stops and the CP/M drive

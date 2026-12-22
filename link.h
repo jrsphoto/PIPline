@@ -16,6 +16,8 @@ enum { LINK_FAILED, LINK_CANCELLED };
 typedef struct Link Link;
 typedef void (*LinkText)(const guint8 *data, gsize len, gpointer user);
 typedef void (*LinkProgress)(gsize done, gsize total, gpointer user);
+/* Anything the user typed while a line is running, or NULL. See link_run. */
+typedef GBytes *(*LinkKeys)(gpointer user);
 
 typedef struct {
     char letter;
@@ -105,8 +107,14 @@ GPtrArray *link_boot_help(Link *l, GError **error);
 GPtrArray *link_boot_slices(Link *l, GError **error);
 gboolean link_boot_go(Link *l, const BootItem *b, GError **error);
 
-/* One line, typed wherever the machine is now. Gives back what it printed. */
-char *link_run(Link *l, const char *text, GError **error);
+/*
+ * One line, typed wherever the machine is now. came_back says whether a prompt
+ * returned; FALSE means the line started a program that is now waiting for the
+ * user. Keys the user types reach the machine while this waits, so the program
+ * can be answered in the terminal.
+ */
+void link_set_keys(Link *l, LinkKeys keys, gpointer user);
+char *link_run(Link *l, const char *text, gboolean *came_back, GError **error);
 
 /* Jobs. Each one wants the machine at a CP/M prompt. */
 GPtrArray *link_read_drives(Link *l, GError **error);

@@ -63,7 +63,7 @@ struct Job {
     char *to;                           /* a new name */
     Drive *drive;
     char want;                          /* drive letter to show */
-    gboolean quiet, convert, cancelled;
+    gboolean quiet, convert, cancelled, came_back;
     char *folder;
     GPtrArray *drives, *files, *items;
     int good;
@@ -116,6 +116,8 @@ static struct {
     GtkWidget *cmd, *cmd_go, *past_button, *past_rows;
     GPtrArray *past;                    /* lines typed before, newest first */
     int past_at;                        /* where up and down have walked to */
+    gboolean take_keys;                 /* a typed line is running: keys go through */
+    guint hand_over;                    /* timer that gives the terminal the keyboard */
     /* the loader */
     GtkDropDown *boots;
     GtkWidget *boot_go, *boot_setup, *where_label;
@@ -197,6 +199,12 @@ static void on_text(const guint8 *data, gsize len, gpointer user)
     post(user, (Message){ .kind = MSG_TEXT, .bytes = g_bytes_new(data, len) });
 }
 
+/* What the user typed, for link_run to pass on while it waits. */
+static GBytes *typed_key(gpointer user)
+{
+    return g_async_queue_try_pop(((Worker *)user)->keys);
+}
+
 static void on_progress(gsize done, gsize total, gpointer user)
 {
     Job *j = user;
@@ -223,6 +231,9 @@ static void worker_step(Worker *w, Link *l)
     if (j) {
         j->worker = w;
         j->run(j, l);
+        /* Cancel stops this job, not every job after it. Some run functions clear
+         * it earlier, so that the listing they do afterwards still happens. */
+        link_cancel(l, FALSE);
         report_where(w, l);
         post(w, (Message){ .kind = MSG_JOB, .job = j });
         return;
@@ -256,6 +267,7 @@ static gpointer worker_main(gpointer data)
         g_error_free(e);
         return NULL;
     }
+    link_set_keys(l, typed_key, w);
     g_mutex_lock(&w->lock);
     w->link = l;
     g_mutex_unlock(&w->lock);
@@ -1621,8 +1633,8 @@ static void type_bytes(const char *data, gsize len)
 {
     if (!app.connected) {
         say("Not connected. Press Connect first.");
-    } else if (app.busy) {
-        say("Wait for the copy to end, or press Cancel.");
+    } else if (app.busy && !app.take_keys) {
+        say("PIPLine is using the machine. Wait for it, or press Cancel.");
     } else if (len && *data == '\x1b') {
         /* An arrow key must go out in one piece. */
         g_async_queue_push(app.worker->keys, g_bytes_new(data, len));
@@ -2637,20 +2649,49 @@ static void remember(const char *text)
 
 static void run_cmd(Job *j, Link *l)
 {
-    char *out = link_run(l, j->line, &j->error);
+    char *out = link_run(l, j->line, &j->came_back, &j->error);
     g_free(out);
 }
 
 static void done_cmd(Job *j)
 {
+    app.take_keys = FALSE;
+    g_clear_handle_id(&app.hand_over, g_source_remove);
+    if (j->error && g_error_matches(j->error, LINK_ERROR, LINK_CANCELLED)) {
+        say("Stopped waiting. Anything still running is in the terminal.");
+        return;
+    }
     if (j->error) {
         complain(j->error->message);
+        return;
+    }
+    if (!j->came_back) {
+        char *text = g_strdup_printf("%s is still going. It is yours in the terminal.", j->line);
+        say(text);
+        g_free(text);
+        gtk_widget_grab_focus(app.term);
         return;
     }
     say("Done.");
     /* The line may have made or erased files, so the CP/M list is read again. */
     if (app.where == WHERE_CPM && chosen_drive())
         drive_chosen();
+}
+
+/*
+ * A line that has not come back after a moment has started a program that wants
+ * an answer. The keyboard goes to the terminal, which is the only place it can
+ * be given, and the message says so.
+ */
+static gboolean hand_over_keyboard(gpointer user)
+{
+    (void)user;
+    app.hand_over = 0;
+    if (app.busy && app.take_keys) {
+        gtk_widget_grab_focus(app.term);
+        say("Still going. Type in the terminal to answer it, or press Cancel to stop waiting.");
+    }
+    return G_SOURCE_REMOVE;
 }
 
 static void cmd_entered(void)
@@ -2665,6 +2706,9 @@ static void cmd_entered(void)
     gtk_editable_set_text(GTK_EDITABLE(app.cmd), "");
     Job *j = job_new(run_cmd, done_cmd);
     j->line = g_steal_pointer(&text);
+    app.take_keys = TRUE;
+    g_clear_handle_id(&app.hand_over, g_source_remove);
+    app.hand_over = g_timeout_add_seconds(2, hand_over_keyboard, NULL);
     char *message = g_strdup_printf("Running %s", j->line);
     start(message, j);
     g_free(message);
@@ -3044,6 +3088,7 @@ static gboolean close_window(void)
     disconnect_port("Not connected");
     g_clear_handle_id(&app.reload_timer, g_source_remove);
     g_clear_handle_id(&app.fit_timer, g_source_remove);
+    g_clear_handle_id(&app.hand_over, g_source_remove);
     g_clear_object(&app.watch);
     g_clear_pointer(&app.boot_list, g_ptr_array_unref);
     g_clear_pointer(&app.past, g_ptr_array_unref);

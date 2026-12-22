@@ -152,12 +152,30 @@ copy and the error message says where it is. Keep that ordering if you touch it.
 
 ### Typing one line
 
-`link_run` sends a line wherever the machine currently is. At a CP/M prompt it
-goes through `command()`, which also turns a Bdos error into a message;
-anywhere else there is no error wording to match, so it uses `settle()` and
-waits for quiet plus a nameable `Where`. It refuses on `WHERE_BUSY` and
-`WHERE_UNKNOWN`, and always marks the drive letters stale, since `ASSIGN` is
-one of the things a user may well type.
+`link_run` sends a line wherever the machine currently is. It refuses on
+`WHERE_BUSY` and `WHERE_UNKNOWN`, and always marks the drive letters stale,
+since `ASSIGN` is one of the things a user may well type. It reports through
+`came_back` whether a prompt returned.
+
+Two things set it apart from `command()`:
+
+* **It never sends a nudge carriage return.** `wait_prompt` does, because it
+  knows what is listening. A typed line may have started anything, so a key
+  pushed into it could do something unwanted.
+* **It passes the user's keys through while it waits**, via the `LinkKeys`
+  callback the worker sets at `link_open`. Without that, a line like `C:XDEMO`
+  leaves the user with no way to answer the program it started, because
+  `type_bytes` drops keys while `app.busy`. `app.take_keys` is the exception
+  that lets them through for this one kind of job, and must stay off for
+  transfers, where injecting bytes would corrupt the XMODEM stream.
+
+`came_back` is decided by: the machine answered, then went quiet for 0.4 s, and
+`link_where` is not `WHERE_BUSY`. `WHERE_BUSY` is precisely "the last line is
+not something you can type at", which is what launching a program leaves
+behind. Requiring that it answered first avoids a false positive from the empty
+screen tail that `enter()` leaves. `RUN_QUIET` is the backstop and is set well
+above the slowest command worth waiting for, which is `STAT` on a CompactFlash
+slice at about 15 seconds.
 
 Nothing here is unit tested: it needs a live `Link`, and the parsing it leans on
 is covered by the `link_classify` cases.
@@ -173,6 +191,10 @@ They talk through two `GAsyncQueue`s (`keys` for typed characters, `jobs` for
 work) and `post()`, which hands a `Message` back to the main thread with
 `g_idle_add_full`. The only thing the main thread touches on the `Link` is
 `link_cancel`, under `w->lock`.
+
+A cancel is cleared in `worker_step` once each job returns, so that stopping one
+job does not make every later job fail. A few `run_` functions clear it earlier
+still, so the listing they do afterwards goes ahead.
 
 Each worker carries a `number`. `deliver()` drops messages from an old worker,
 so reconnecting cannot show stale output. Keep that check in any new message

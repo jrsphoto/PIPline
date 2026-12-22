@@ -35,6 +35,8 @@ struct Link {
     gpointer user;
     gint cancel;                /* atomic */
     char *dead;                 /* why the port stopped working */
+    LinkKeys keys;              /* what the user typed, while link_run waits */
+    gpointer keys_user;
     GString *tail;              /* the last characters the machine sent */
     GString *watch;             /* the same, for noticing what the loader started */
     char *app;                  /* ROM application the loader last said it started */
@@ -206,6 +208,12 @@ void link_close(Link *l)
 void link_cancel(Link *l, gboolean on) { g_atomic_int_set(&l->cancel, on); }
 const char *link_dead(Link *l) { return l->dead; }
 void link_touched(Link *l) { l->stale = TRUE; }
+
+void link_set_keys(Link *l, LinkKeys keys, gpointer user)
+{
+    l->keys = keys;
+    l->keys_user = user;
+}
 
 static void die(Link *l, const char *why)
 {
@@ -852,6 +860,23 @@ static gboolean need_prompt(Link *l, GError **error)
     return FALSE;
 }
 
+/* Turn a CP/M error line in the output into a message, and drop the output. */
+static gboolean cpm_error(char **out, GError **error)
+{
+    GMatchInfo *m = NULL;
+    gboolean bad = *out && g_regex_match(
+        regex("(?:Bdos Err|CP/M Error) On [A-P][^\\r\\n]*", G_REGEX_CASELESS), *out, 0, &m);
+    if (bad) {
+        char *said = g_match_info_fetch(m, 0);
+        FAIL(error, "CP/M reports: %s", g_strstrip(said));
+        g_free(said);
+        g_clear_pointer(out, g_free);
+    }
+    if (m)
+        g_match_info_free(m);
+    return bad;
+}
+
 G_GNUC_PRINTF(4, 5)
 static char *command(Link *l, double quiet, GError **error, const char *format, ...)
 {
@@ -862,16 +887,7 @@ static char *command(Link *l, double quiet, GError **error, const char *format, 
     enter(l, text);
     g_free(text);
     char *out = wait_prompt(l, quiet, error);
-    GMatchInfo *m = NULL;
-    if (out && g_regex_match(regex("(?:Bdos Err|CP/M Error) On [A-P][^\\r\\n]*", G_REGEX_CASELESS),
-                             out, 0, &m)) {
-        char *said = g_match_info_fetch(m, 0);
-        FAIL(error, "CP/M reports: %s", g_strstrip(said));
-        g_free(said);
-        g_clear_pointer(&out, g_free);
-    }
-    if (m)
-        g_match_info_free(m);
+    cpm_error(&out, error);
     return out;
 }
 
@@ -1578,39 +1594,82 @@ gboolean link_boot_go(Link *l, const BootItem *b, GError **error)
 /* --- running one line ---------------------------------------------------- */
 
 /*
+ * How long the machine may stay silent before this gives up waiting. A line
+ * that starts a program which prints nothing to the serial port, like a demo
+ * drawing on the video card, looks exactly like a slow command from here, so
+ * this has to be longer than the slowest command worth waiting for. Reading a
+ * CompactFlash slice with STAT has taken 15 seconds.
+ */
+#define RUN_QUIET 40.0
+
+/*
  * Type one line where the machine is now, and give back what it printed.
  *
- * At a CP/M prompt this goes through command(), which also turns a Bdos error
- * into a message. In Forth, a BASIC, the Monitor or the loader there is no
- * error wording to look for, so it waits for the machine to go quiet and come
- * back to a prompt it knows.
+ * Unlike PIPLine's own commands this never sends a carriage return to hurry
+ * the machine along. There it knows what is listening; here the line may have
+ * started anything, and a key pushed into somebody else's program could do
+ * something unwanted.
  *
- * A line that starts a program which then waits for input will sit here until
- * the wait runs out. Cancel stops the waiting, and the program is still running
- * on the machine afterwards, which link_where will say.
+ * Instead, keys the user types are passed through while this waits, so a
+ * program that wants an answer can be answered in the terminal and the prompt
+ * comes back by itself. came_back is FALSE if it never did.
  */
-char *link_run(Link *l, const char *text, GError **error)
+char *link_run(Link *l, const char *text, gboolean *came_back, GError **error)
 {
+    *came_back = FALSE;
     read_text(l, NULL);
-    Where w = link_where(l);
-    if (w == WHERE_BUSY) {
+    Where start = link_where(l);
+    if (start == WHERE_BUSY) {
         FAIL(error, "The machine is in the middle of something. Wait for it to finish, or clear "
                     "the line you started in the terminal, then try again.");
         return NULL;
     }
-    if (w == WHERE_UNKNOWN) {
+    if (start == WHERE_UNKNOWN) {
         FAIL(error, "Nothing has come from the machine yet, so PIPLine cannot tell what would "
                     "read the line. Press Return in the terminal first.");
         return NULL;
     }
     /* Anything typed can move the drive letters, ASSIGN most of all. */
     l->stale = TRUE;
-    if (w == WHERE_CPM)
-        return command(l, 60, error, "%s", text);
     enter(l, text);
+
     GString *out = g_string_new(NULL);
-    gboolean ok = settle(l, out, 60, error);
-    char *clean = ok ? strip_ansi(out->str) : NULL;
+    double last = now();
+    gboolean spoke = FALSE, stopped = FALSE;
+    while (!*came_back) {
+        if (!carry_on(l, error)) {
+            stopped = TRUE;
+            break;
+        }
+        /* Let the user answer whatever is running. */
+        if (l->keys) {
+            GBytes *key = l->keys(l->keys_user);
+            if (key) {
+                gsize n;
+                const void *p = g_bytes_get_data(key, &n);
+                link_write(l, p, n);
+                g_bytes_unref(key);
+                last = now();
+            }
+        }
+        if (read_text(l, out)) {
+            last = now();
+            spoke = TRUE;
+        } else if (spoke && now() - last > 0.4 && link_where(l) != WHERE_BUSY) {
+            /* It answered and then stopped at something a line can be typed at.
+             * WHERE_BUSY is exactly the case where the last line is not one. */
+            *came_back = TRUE;
+        } else if (now() - last > RUN_QUIET) {
+            break;
+        }
+    }
+    if (stopped) {
+        g_string_free(out, TRUE);
+        return NULL;
+    }
+    char *clean = strip_ansi(out->str);
     g_string_free(out, TRUE);
+    if (*came_back && start == WHERE_CPM)
+        cpm_error(&clean, error);
     return clean;
 }

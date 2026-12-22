@@ -89,24 +89,50 @@ struct Worker {
     gint64 looked;
 };
 
+/* --- one of the two file panels ------------------------------------------ */
+
+/*
+ * Either panel can show any of these. The bar above it changes to match, and so
+ * do the columns, because a CP/M drive has notes and no date while a folder has
+ * a date and no notes.
+ */
+typedef enum { PLACE_PC, PLACE_WEB, PLACE_CPM } PlaceKind;
+
+typedef struct {
+    int which;                          /* 0 left, 1 right. Only for the settings keys */
+    PlaceKind kind;
+
+    /* Where it is. One of these matters, depending on kind. */
+    char *folder;                       /* PLACE_PC */
+    char *url;                          /* PLACE_WEB */
+    char *drive_letter;                 /* PLACE_CPM, the letter last chosen */
+    GPtrArray *drive_list;              /* PLACE_CPM, what the machine offers */
+
+    GtkColumnView *view;
+    GListStore *files;
+    GtkMultiSelection *pick;
+    GtkWidget *menu;                    /* the right-click menu */
+    GtkWidget *bars;                    /* holds the two header rows, one showing */
+    GtkWidget *path, *up, *browse;      /* the folder and page row */
+    GtkDropDown *drives;                /* the CP/M row */
+    GtkWidget *refresh;
+    GtkDropDown *kind_pick;             /* what this panel is showing */
+    GtkColumnViewColumn *c_size, *c_date, *c_notes;
+    GFileMonitor *watch;
+    gboolean filling;                   /* the drive list is being rebuilt, ignore changes */
+} Side;
+
 /* Everything the window has. */
 static struct {
     GtkWindow *window;
-    GtkDropDown *ports, *drives, *rows;
-    GtkWidget *connect, *takeover, *convert, *path, *refresh, *send, *get, *cancel, *bar, *status;
-    GtkWidget *side_label, *del, *ren, *view, *edit, *mkdir, *pc_menu, *cpm_menu, *type_in;
-    gboolean cpm_side;                  /* Delete, Rename and View work on the CP/M list */
+    GtkDropDown *ports, *rows;
+    GtkWidget *connect, *takeover, *convert, *cancel, *bar, *status;
+    GtkWidget *side_label, *del, *ren, *view, *edit, *mkdir, *type_in, *send, *get;
+    Side side[2];
+    int active;                         /* the panel used last, 0 or 1 */
     GtkWidget *panes, *split, *term_area, *term, *term_size;
-    GtkColumnView *pc_view, *cpm_view;
-    GListStore *pc_files, *cpm_files;
-    GtkMultiSelection *pc_pick, *cpm_pick;
-    GFileMonitor *watch;
     char **port_names;
-    GPtrArray *drive_list;
-    char *folder;
-    char *url;                          /* a web page is showing on the left, not a folder */
     char *temp;                         /* where fetched copies go for this session */
-    char *drive_letter;
     GKeyFile *settings;
     Worker *worker;
     int worker_number;
@@ -360,6 +386,9 @@ static void open_in_editor(Row *r);
 
 static void say(const char *text) { gtk_label_set_text(GTK_LABEL(app.status), text); }
 
+/* The panel used last. The middle buttons act on it. */
+static Side *here(void) { return &app.side[app.active]; }
+
 static void complain(const char *text)
 {
     say(text);
@@ -411,8 +440,8 @@ static int ask(const char *title, const char *text, GPtrArray *names, const char
 
 static Drive *chosen_drive(void)
 {
-    guint i = gtk_drop_down_get_selected(app.drives);
-    return app.drive_list && i < app.drive_list->len ? app.drive_list->pdata[i] : NULL;
+    guint i = gtk_drop_down_get_selected(app.side[1].drives);
+    return app.side[1].drive_list && i < app.side[1].drive_list->len ? app.side[1].drive_list->pdata[i] : NULL;
 }
 
 /* The chosen rows, without folders. Free with g_ptr_array_unref. */
@@ -467,12 +496,12 @@ static void update_buttons(void)
     gtk_button_set_label(GTK_BUTTON(app.connect), app.worker ? "Disconnect" : "Connect");
     gtk_widget_set_sensitive(app.connect, !app.busy);
     gtk_widget_set_sensitive(app.takeover, ready);
-    gtk_widget_set_sensitive(app.refresh, ready);
-    gtk_widget_set_sensitive(GTK_WIDGET(app.drives), ready);
-    gboolean web = app.url != NULL;
-    gtk_widget_set_sensitive(app.send, ready && d && !drive_is_rom(d) && any_chosen(app.pc_pick));
-    gtk_widget_set_sensitive(app.get, ready && d && !web && any_chosen(app.cpm_pick));
-    Row *one = picked_one(app.pc_pick);
+    gtk_widget_set_sensitive(app.side[1].refresh, ready);
+    gtk_widget_set_sensitive(GTK_WIDGET(app.side[1].drives), ready);
+    gboolean web = app.side[0].url != NULL;
+    gtk_widget_set_sensitive(app.send, ready && d && !drive_is_rom(d) && any_chosen(app.side[0].pick));
+    gtk_widget_set_sensitive(app.get, ready && d && !web && any_chosen(app.side[1].pick));
+    Row *one = picked_one(app.side[0].pick);
     gtk_widget_set_sensitive(app.type_in, ready && one && !one->folder);
     gtk_widget_set_visible(app.bar, app.busy);
     gtk_widget_set_visible(app.cancel, app.busy);
@@ -491,13 +520,13 @@ static void update_buttons(void)
         gtk_widget_set_sensitive(app.boot_setup, ready);
 
     /* Delete, Rename and View work on the list that was used last. */
-    guint n_pc = picked_count(app.pc_pick), n_cpm = picked_count(app.cpm_pick);
-    GPtrArray *files = chosen(app.cpm_side ? app.cpm_pick : app.pc_pick);
+    guint n_pc = picked_count(app.side[0].pick), n_cpm = picked_count(app.side[1].pick);
+    GPtrArray *files = chosen(here()->pick);
     gboolean locked = FALSE;
     for (guint i = 0; i < files->len; i++)
         locked |= ((Row *)files->pdata[i])->read_only;
     gboolean can_del, can_ren, can_view;
-    if (app.cpm_side) {
+    if (here()->kind == PLACE_CPM) {
         gboolean writable = ready && d && !drive_is_rom(d) && !locked;
         can_del = writable && files->len;
         can_ren = writable && files->len == 1 && n_cpm == 1;
@@ -518,20 +547,20 @@ static void update_buttons(void)
     }
     g_ptr_array_unref(files);
     gtk_widget_set_sensitive(app.del, can_del);
-    set_tip(app.del, app.cpm_side && locked
+    set_tip(app.del, here()->kind == PLACE_CPM && locked
         ? "A read only file is selected. CP/M will not erase or rename it."
         : "PC files go to the Trash. CP/M files are erased for good. Key: Delete");
     gtk_widget_set_sensitive(app.ren, can_ren);
     gtk_widget_set_sensitive(app.view, can_view);
-    gboolean can_edit = !app.cpm_side && !web && n_pc == 1 && one && !one->folder;
+    gboolean can_edit = here()->kind == PLACE_PC && n_pc == 1 && one && !one->folder;
     gtk_widget_set_sensitive(app.edit, can_edit);
-    gtk_widget_set_sensitive(app.mkdir, !app.cpm_side && !web);
+    gtk_widget_set_sensitive(app.mkdir, here()->kind == PLACE_PC);
     GActionMap *m = G_ACTION_MAP(g_application_get_default());
     static const char *const names[] = { "delete", "rename", "view", "newfolder", "copy",
                                         "edit" };
-    gboolean on[] = { can_del, can_ren, can_view, !app.cpm_side && !web,
-                      app.cpm_side ? gtk_widget_get_sensitive(app.get)
-                                   : gtk_widget_get_sensitive(app.send),
+    gboolean on[] = { can_del, can_ren, can_view, here()->kind == PLACE_PC,
+                      here()->kind == PLACE_CPM ? gtk_widget_get_sensitive(app.get)
+                                                : gtk_widget_get_sensitive(app.send),
                       can_edit };
     for (int i = 0; i < 6; i++)
         g_simple_action_set_enabled(G_SIMPLE_ACTION(g_action_map_lookup_action(m, names[i])), on[i]);
@@ -545,12 +574,12 @@ static void update_buttons(void)
 
 static void load_folder(void)
 {
-    GDir *dir = g_dir_open(app.folder, 0, NULL);
+    GDir *dir = g_dir_open(app.side[0].folder, 0, NULL);
     GPtrArray *rows = g_ptr_array_new_with_free_func(g_object_unref);
     for (const char *name; dir && (name = g_dir_read_name(dir));) {
         if (*name == '.')
             continue;
-        char *path = g_build_filename(app.folder, name, NULL);
+        char *path = g_build_filename(app.side[0].folder, name, NULL);
         struct stat st;
         if (stat(path, &st) == 0 && (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode))) {
             Row *r = g_object_new(ROW_TYPE, NULL);
@@ -568,16 +597,16 @@ static void load_folder(void)
 
     /* Keep what was chosen, when a folder is only read again. */
     GHashTable *keep = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    GPtrArray *old = chosen(app.pc_pick);
+    GPtrArray *old = chosen(app.side[0].pick);
     for (guint i = 0; i < old->len; i++)
         g_hash_table_add(keep, g_strdup(((Row *)old->pdata[i])->path));
     g_ptr_array_unref(old);
-    g_list_store_splice(app.pc_files, 0, g_list_model_get_n_items(G_LIST_MODEL(app.pc_files)),
+    g_list_store_splice(app.side[0].files, 0, g_list_model_get_n_items(G_LIST_MODEL(app.side[0].files)),
                         rows->pdata, rows->len);
     for (guint i = 0; g_hash_table_size(keep) && i < rows->len; i++) {
-        Row *r = g_list_model_get_item(G_LIST_MODEL(app.pc_pick), i);
+        Row *r = g_list_model_get_item(G_LIST_MODEL(app.side[0].pick), i);
         if (g_hash_table_contains(keep, r->path))
-            gtk_selection_model_select_item(GTK_SELECTION_MODEL(app.pc_pick), i, FALSE);
+            gtk_selection_model_select_item(GTK_SELECTION_MODEL(app.side[0].pick), i, FALSE);
         g_object_unref(r);
     }
     g_hash_table_unref(keep);
@@ -603,30 +632,31 @@ static void set_folder(const char *path)
 {
     char *full = *path == '~' && (!path[1] || path[1] == '/')
                      ? g_build_filename(g_get_home_dir(), path + 1, NULL)
-                     : g_canonicalize_filename(path, app.folder ? app.folder : "/");
+                     : g_canonicalize_filename(path, app.side[0].folder ? app.side[0].folder : "/");
     if (g_file_test(full, G_FILE_TEST_IS_DIR)) {
-        g_free(app.folder);
-        app.folder = g_steal_pointer(&full);
-    } else if (!app.folder) {
-        app.folder = g_strdup(g_get_home_dir());
+        g_free(app.side[0].folder);
+        app.side[0].folder = g_steal_pointer(&full);
+    } else if (!app.side[0].folder) {
+        app.side[0].folder = g_strdup(g_get_home_dir());
     }
     g_free(full);
-    g_clear_pointer(&app.url, g_free);
-    gtk_editable_set_text(GTK_EDITABLE(app.path), app.folder);
-    g_clear_object(&app.watch);
-    GFile *f = g_file_new_for_path(app.folder);
-    app.watch = g_file_monitor_directory(f, G_FILE_MONITOR_NONE, NULL, NULL);
+    g_clear_pointer(&app.side[0].url, g_free);
+    app.side[0].kind = PLACE_PC;
+    gtk_editable_set_text(GTK_EDITABLE(app.side[0].path), app.side[0].folder);
+    g_clear_object(&app.side[0].watch);
+    GFile *f = g_file_new_for_path(app.side[0].folder);
+    app.side[0].watch = g_file_monitor_directory(f, G_FILE_MONITOR_NONE, NULL, NULL);
     g_object_unref(f);
-    if (app.watch)
-        g_signal_connect(app.watch, "changed", G_CALLBACK(folder_changed), NULL);
-    gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(app.pc_pick));
+    if (app.side[0].watch)
+        g_signal_connect(app.side[0].watch, "changed", G_CALLBACK(folder_changed), NULL);
+    gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(app.side[0].pick));
     load_folder();
 }
 
 /* An http or https address lists a web page. Anything else is a folder here. */
 static void path_entered(void)
 {
-    char *text = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(app.path))));
+    char *text = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(app.side[0].path))));
     if (web_is_url(text))
         set_url(text);
     else
@@ -636,14 +666,14 @@ static void path_entered(void)
 
 static void go_up(void)
 {
-    if (app.url) {
-        char *up = web_parent(app.url);
+    if (app.side[0].url) {
+        char *up = web_parent(app.side[0].url);
         if (up)
             set_url(up);
         g_free(up);
         return;
     }
-    char *up = g_path_get_dirname(app.folder);
+    char *up = g_path_get_dirname(app.side[0].folder);
     set_folder(up);
     g_free(up);
 }
@@ -662,7 +692,7 @@ static void browsed(GObject *dialog, GAsyncResult *result, gpointer user)
 static void browse(void)
 {
     GtkFileDialog *d = gtk_file_dialog_new();
-    GFile *f = g_file_new_for_path(app.folder);
+    GFile *f = g_file_new_for_path(app.side[0].folder);
     gtk_file_dialog_set_title(d, "Choose a folder");
     gtk_file_dialog_set_initial_folder(d, f);
     gtk_file_dialog_select_folder(d, app.window, NULL, browsed, NULL);
@@ -673,10 +703,10 @@ static void browse(void)
 static void pc_opened(GtkColumnView *view, guint position, gpointer user)
 {
     (void)view, (void)user;
-    Row *r = g_list_model_get_item(G_LIST_MODEL(app.pc_pick), position);
+    Row *r = g_list_model_get_item(G_LIST_MODEL(app.side[0].pick), position);
     if (r && r->folder)
-        app.url ? set_url(r->path) : set_folder(r->path);
-    else if (r && !app.url)
+        app.side[0].url ? set_url(r->path) : set_folder(r->path);
+    else if (r && !app.side[0].url)
         open_in_editor(r);
     g_clear_object(&r);
 }
@@ -694,19 +724,19 @@ static void start(const char *message, Job *j)
 
 static void clear_drives(void)
 {
-    app.filling = TRUE;
-    gtk_drop_down_set_model(app.drives, NULL);
-    app.filling = FALSE;
-    g_clear_pointer(&app.drive_list, g_ptr_array_unref);
-    g_list_store_remove_all(app.cpm_files);
+    app.side[1].filling = TRUE;
+    gtk_drop_down_set_model(app.side[1].drives, NULL);
+    app.side[1].filling = FALSE;
+    g_clear_pointer(&app.side[1].drive_list, g_ptr_array_unref);
+    g_list_store_remove_all(app.side[1].files);
 }
 
 static void show_files(GPtrArray *files, const char *message)
 {
     Drive *d = chosen_drive();
-    g_free(app.drive_letter);
-    app.drive_letter = g_strdup_printf("%c", d->letter);
-    g_list_store_remove_all(app.cpm_files);
+    g_free(app.side[1].drive_letter);
+    app.side[1].drive_letter = g_strdup_printf("%c", d->letter);
+    g_list_store_remove_all(app.side[1].files);
     for (guint i = 0; i < files->len; i++) {
         CpmFile *f = files->pdata[i];
         Row *r = g_object_new(ROW_TYPE, NULL);
@@ -717,7 +747,7 @@ static void show_files(GPtrArray *files, const char *message)
                             : f->read_only            ? "read only"
                             : f->system               ? "system"
                                                       : "");
-        g_list_store_append(app.cpm_files, r);
+        g_list_store_append(app.side[1].files, r);
         g_object_unref(r);
     }
     char *text = g_strdup_printf("%s%s%u file%s on %c:", message ? message : "",
@@ -759,12 +789,12 @@ static void done_read_drives(Job *j)
         if (d->letter == j->drive->letter)
             at = i;
     }
-    app.filling = TRUE;
-    g_clear_pointer(&app.drive_list, g_ptr_array_unref);
-    app.drive_list = g_steal_pointer(&j->drives);
-    gtk_drop_down_set_model(app.drives, G_LIST_MODEL(names));
-    gtk_drop_down_set_selected(app.drives, at);
-    app.filling = FALSE;
+    app.side[1].filling = TRUE;
+    g_clear_pointer(&app.side[1].drive_list, g_ptr_array_unref);
+    app.side[1].drive_list = g_steal_pointer(&j->drives);
+    gtk_drop_down_set_model(app.side[1].drives, G_LIST_MODEL(names));
+    gtk_drop_down_set_selected(app.side[1].drives, at);
+    app.side[1].filling = FALSE;
     g_object_unref(names);
     show_files(j->files, NULL);
 }
@@ -773,7 +803,7 @@ static void read_drives(gboolean quiet)
 {
     Job *j = job_new(run_read_drives, done_read_drives);
     Drive *d = chosen_drive();
-    j->want = d ? d->letter : app.drive_letter ? *app.drive_letter : 0;
+    j->want = d ? d->letter : app.side[1].drive_letter ? *app.side[1].drive_letter : 0;
     j->quiet = quiet;
     start("Reading the drives", j);
 }
@@ -793,9 +823,9 @@ static void done_list(Job *j)
 static void drive_chosen(void)
 {
     Drive *d = chosen_drive();
-    if (app.filling || !d || !app.worker || app.busy)
+    if (app.side[1].filling || !d || !app.worker || app.busy)
         return;
-    g_list_store_remove_all(app.cpm_files);
+    g_list_store_remove_all(app.side[1].files);
     Job *j = job_new(run_list, done_list);
     j->drive = drive_copy(d);
     char *text = g_strdup_printf("Reading %c:", d->letter);
@@ -947,7 +977,7 @@ static void done_copy(Job *j)
 
 static Row *cpm_file(const char *name)
 {
-    GListModel *m = G_LIST_MODEL(app.cpm_files);
+    GListModel *m = G_LIST_MODEL(app.side[1].files);
     for (guint i = 0; i < g_list_model_get_n_items(m); i++) {
         Row *r = g_list_model_get_item(m, i);
         g_object_unref(r);              /* the list still holds it */
@@ -1066,15 +1096,15 @@ static void fetch_chosen(void (*then)(GPtrArray *local));
 
 static void copy_to_cpm(void)
 {
-    if (app.url)
+    if (app.side[0].url)
         fetch_chosen(web_then_copy);
     else
-        copy_rows_to_cpm(chosen(app.pc_pick));
+        copy_rows_to_cpm(chosen(app.side[0].pick));
 }
 
 static void copy_to_pc(void)
 {
-    GPtrArray *rows = chosen(app.cpm_pick);
+    GPtrArray *rows = chosen(app.side[1].pick);
     Job *j = copy_job(run_receive);
     GHashTable *clashes = g_hash_table_new(NULL, NULL);
     GPtrArray *clash_text = g_ptr_array_new_with_free_func(g_free);
@@ -1082,7 +1112,7 @@ static void copy_to_pc(void)
         Item *it = g_new0(Item, 1);
         it->name = g_strdup(((Row *)rows->pdata[i])->name);
         char *pc_name = g_strdelimit(g_strdup(it->name), "/", '-');
-        it->path = g_build_filename(app.folder, pc_name, NULL);
+        it->path = g_build_filename(app.side[0].folder, pc_name, NULL);
         g_free(pc_name);
         g_ptr_array_add(j->items, it);
         if (g_file_test(it->path, G_FILE_TEST_EXISTS)) {
@@ -1251,7 +1281,7 @@ static void show_text(const char *title, GBytes *bytes, gboolean from_cpm)
 
 static void pc_delete(void)
 {
-    GPtrArray *rows = chosen(app.pc_pick);
+    GPtrArray *rows = chosen(app.side[0].pick);
     if (!rows->len || !confirm("Move to Trash", "Move these files to the Trash?", rows,
                                "Move to Trash")) {
         g_ptr_array_unref(rows);
@@ -1300,7 +1330,7 @@ static void pc_delete(void)
 
 static void pc_rename(void)
 {
-    Row *r = picked_one(app.pc_pick);
+    Row *r = picked_one(app.side[0].pick);
     if (!r)
         return;
     char *text = g_strdup_printf("New name for %s:", r->name);
@@ -1327,7 +1357,7 @@ static void pc_new_folder(void)
 {
     char *name = ask_name("New folder", "Name for the new folder:", "New folder", "Make it");
     if (name) {
-        char *path = g_build_filename(app.folder, name, NULL);
+        char *path = g_build_filename(app.side[0].folder, name, NULL);
         if (strchr(name, '/'))
             complain("A name cannot have / in it.");
         else if (g_mkdir(path, 0755) != 0) {
@@ -1362,11 +1392,11 @@ static void web_then_view(GPtrArray *local);
 
 static void pc_view(void)
 {
-    if (app.url) {
+    if (app.side[0].url) {
         fetch_chosen(web_then_view);
         return;
     }
-    Row *r = picked_one(app.pc_pick);
+    Row *r = picked_one(app.side[0].pick);
     if (r)
         view_local(r);
 }
@@ -1411,7 +1441,7 @@ static Job *cpm_job(void (*run)(Job *, Link *), void (*done)(Job *))
 
 static void cpm_delete(void)
 {
-    GPtrArray *rows = chosen(app.cpm_pick);
+    GPtrArray *rows = chosen(app.side[1].pick);
     Drive *d = chosen_drive();
     char *text = d ? g_strdup_printf("Erase these files from %c:? CP/M has no Trash, so they "
                                      "cannot be got back.", d->letter) : NULL;
@@ -1459,7 +1489,7 @@ static void done_rename(Job *j)
 
 static void cpm_rename(void)
 {
-    Row *r = picked_one(app.cpm_pick);
+    Row *r = picked_one(app.side[1].pick);
     if (!r)
         return;
     char *text = g_strdup_printf("New name for %s. Up to 8 letters, a dot, and up to 3 more:",
@@ -1520,7 +1550,7 @@ static void done_view(Job *j)
 
 static void cpm_view(void)
 {
-    GPtrArray *rows = chosen(app.cpm_pick);
+    GPtrArray *rows = chosen(app.side[1].pick);
     if (rows->len == 1 && app.worker && app.connected && !app.busy) {
         Job *j = cpm_job(run_view, done_view);
         j->to = g_strdup(((Row *)rows->pdata[0])->name);
@@ -1532,28 +1562,30 @@ static void cpm_view(void)
 
 /* --- which side, buttons and right-click --- */
 
-static void delete_clicked(void) { app.cpm_side ? cpm_delete() : pc_delete(); }
-static void rename_clicked(void) { app.cpm_side ? cpm_rename() : pc_rename(); }
-static void view_clicked(void) { app.cpm_side ? cpm_view() : pc_view(); }
-static void copy_clicked(void) { app.cpm_side ? copy_to_pc() : copy_to_cpm(); }
+/* These act on the panel used last, so what it is showing decides what happens. */
+static gboolean on_cpm(void) { return here()->kind == PLACE_CPM; }
+static void delete_clicked(void) { on_cpm() ? cpm_delete() : pc_delete(); }
+static void rename_clicked(void) { on_cpm() ? cpm_rename() : pc_rename(); }
+static void view_clicked(void) { on_cpm() ? cpm_view() : pc_view(); }
+static void copy_clicked(void) { on_cpm() ? copy_to_pc() : copy_to_cpm(); }
 
 static void use_side(gboolean cpm)
 {
-    if (app.cpm_side != cpm) {
-        app.cpm_side = cpm;
+    if (app.active != (cpm ? 1 : 0)) {
+        app.active = cpm ? 1 : 0;
         update_buttons();
     }
 }
 
 static void pc_picked(void)
 {
-    if (picked_count(app.pc_pick))
+    if (picked_count(app.side[0].pick))
         use_side(FALSE);
 }
 
 static void cpm_picked(void)
 {
-    if (picked_count(app.cpm_pick))
+    if (picked_count(app.side[1].pick))
         use_side(TRUE);
 }
 
@@ -1564,7 +1596,7 @@ static void right_click(GtkGestureClick *g, int n, double x, double y, gpointer 
     (void)n;
     gboolean cpm = GPOINTER_TO_INT(user);
     GtkWidget *view = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
-    GtkMultiSelection *pick = cpm ? app.cpm_pick : app.pc_pick;
+    GtkMultiSelection *pick = cpm ? app.side[1].pick : app.side[0].pick;
     GtkWidget *hit = gtk_widget_pick(view, x, y, GTK_PICK_DEFAULT);
     GtkListItem *item = NULL;
     for (GtkWidget *w = hit; w && w != view && !item; w = gtk_widget_get_parent(w))
@@ -1574,9 +1606,9 @@ static void right_click(GtkGestureClick *g, int n, double x, double y, gpointer 
         if (!gtk_selection_model_is_selected(GTK_SELECTION_MODEL(pick), at))
             gtk_selection_model_select_item(GTK_SELECTION_MODEL(pick), at, TRUE);
     }
-    app.cpm_side = !cpm;                /* make use_side update even if nothing changed */
+    app.active = cpm ? 0 : 1;           /* make use_side update even if nothing changed */
     use_side(cpm);
-    GtkWidget *menu = cpm ? app.cpm_menu : app.pc_menu;
+    GtkWidget *menu = cpm ? app.side[1].menu : app.side[0].menu;
     gtk_popover_set_pointing_to(GTK_POPOVER(menu), &(GdkRectangle){ (int)x, (int)y, 1, 1 });
     gtk_popover_popup(GTK_POPOVER(menu));
     gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
@@ -1599,7 +1631,7 @@ static void add_right_click(GtkColumnView *view, gboolean cpm)
     gtk_widget_set_parent(pop, GTK_WIDGET(view));
     gtk_popover_set_has_arrow(GTK_POPOVER(pop), FALSE);
     gtk_widget_set_halign(pop, GTK_ALIGN_START);
-    *(cpm ? &app.cpm_menu : &app.pc_menu) = pop;
+    *(cpm ? &app.side[1].menu : &app.side[0].menu) = pop;
     g_object_unref(top), g_object_unref(rest), g_object_unref(m);
 
     GtkGesture *g = gtk_gesture_click_new();
@@ -2217,11 +2249,11 @@ static void type_file(void)
 {
     if (!app.connected || app.busy)
         return;
-    if (app.url) {
+    if (app.side[0].url) {
         fetch_chosen(web_then_type);
         return;
     }
-    Row *r = picked_one(app.pc_pick);
+    Row *r = picked_one(app.side[0].pick);
     if (r && !r->folder)
         type_local(r);
 }
@@ -2263,9 +2295,9 @@ static void open_in_editor(Row *r)
  * CP/M file would have to come over and go back, which is its own job. */
 static void edit_clicked(void)
 {
-    if (app.url || app.cpm_side)
+    if (here()->kind != PLACE_PC)
         return;
-    Row *r = picked_one(app.pc_pick);
+    Row *r = picked_one(app.side[0].pick);
     if (r && !r->folder)
         open_in_editor(r);
 }
@@ -2333,7 +2365,7 @@ static void web_listed(GPtrArray *items, GBytes *data, GError *e, gpointer user)
             complain(e->message);
         return;
     }
-    g_list_store_remove_all(app.pc_files);
+    g_list_store_remove_all(app.side[0].files);
     for (guint i = 0; i < items->len; i++) {
         WebItem *w = items->pdata[i];
         Row *r = g_object_new(ROW_TYPE, NULL);
@@ -2343,7 +2375,7 @@ static void web_listed(GPtrArray *items, GBytes *data, GError *e, gpointer user)
         r->read_only = TRUE;
         /* A page does not say how big a file is, and asking would be a visit each. */
         r->size = -1;
-        g_list_store_append(app.pc_files, r);
+        g_list_store_append(app.side[0].files, r);
         g_object_unref(r);
     }
     char *text = g_strdup_printf("%u thing%s on the page", items->len,
@@ -2354,16 +2386,17 @@ static void web_listed(GPtrArray *items, GBytes *data, GError *e, gpointer user)
 
 static void set_url(const char *url)
 {
-    g_free(app.url);
-    app.url = g_strdup(url);
-    g_clear_object(&app.watch);          /* nothing local to watch while a page is showing */
-    gtk_editable_set_text(GTK_EDITABLE(app.path), app.url);
-    gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(app.pc_pick));
-    g_list_store_remove_all(app.pc_files);
-    char *text = g_strdup_printf("Reading %s", app.url);
+    g_free(app.side[0].url);
+    app.side[0].url = g_strdup(url);
+    app.side[0].kind = PLACE_WEB;
+    g_clear_object(&app.side[0].watch);          /* nothing local to watch while a page is showing */
+    gtk_editable_set_text(GTK_EDITABLE(app.side[0].path), app.side[0].url);
+    gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(app.side[0].pick));
+    g_list_store_remove_all(app.side[0].files);
+    char *text = g_strdup_printf("Reading %s", app.side[0].url);
     web_busy(TRUE, text);
     g_free(text);
-    web_list(app.url, web_listed, NULL);
+    web_list(app.side[0].url, web_listed, NULL);
 }
 
 /* --- fetching before doing something with it ----------------------------- */
@@ -2451,7 +2484,7 @@ static void fetch_next(Fetch *f)
 /* Fetch what is chosen on the page, then hand the copies to then. */
 static void fetch_chosen(void (*then)(GPtrArray *local))
 {
-    GPtrArray *rows = chosen(app.pc_pick);
+    GPtrArray *rows = chosen(app.side[0].pick);
     for (guint i = rows->len; i-- > 0;)
         if (((Row *)rows->pdata[i])->folder)
             g_ptr_array_remove_index(rows, i);
@@ -2606,7 +2639,7 @@ static void save_text(void)
     GtkFileDialog *d = gtk_file_dialog_new();
     gtk_file_dialog_set_title(d, "Save the terminal text");
     gtk_file_dialog_set_initial_name(d, name);
-    GFile *here = g_file_new_for_path(app.folder);
+    GFile *here = g_file_new_for_path(app.side[0].folder);
     gtk_file_dialog_set_initial_folder(d, here);
     gtk_file_dialog_save(d, app.window, NULL, saved_text, NULL);
     g_object_unref(here);
@@ -3024,29 +3057,34 @@ static GtkWidget *build_loader(void)
 
 static GtkWidget *build_panes(void)
 {
+    app.side[0].which = 0;
+    app.side[1].which = 1;
+    app.side[0].kind = PLACE_PC;
+    app.side[1].kind = PLACE_CPM;
+
     /* Left: the PC */
     GtkWidget *left = vbox(), *bar = hbox();
-    app.path = gtk_entry_new();
-    gtk_widget_set_hexpand(app.path, TRUE);
-    g_signal_connect(app.path, "activate", G_CALLBACK(path_entered), NULL);
+    app.side[0].path = gtk_entry_new();
+    gtk_widget_set_hexpand(app.side[0].path, TRUE);
+    g_signal_connect(app.side[0].path, "activate", G_CALLBACK(path_entered), NULL);
     GtkWidget *up = gtk_button_new_from_icon_name("go-up-symbolic");
     set_tip(up, "Go up one folder");
     g_signal_connect(up, "clicked", G_CALLBACK(go_up), NULL);
     add(bar, gtk_label_new("This PC"));
-    add(bar, app.path);
+    add(bar, app.side[0].path);
     add(bar, up);
     add(bar, button("Browse", NULL, G_CALLBACK(browse)));
-    app.pc_view = file_view(&app.pc_files, &app.pc_pick);
-    gtk_widget_set_name(GTK_WIDGET(app.pc_view), "pc-list");
-    GtkColumnViewColumn *name = add_column(app.pc_view, "Name", COL_NAME, 0);
-    add_column(app.pc_view, "Size", COL_SIZE, 90);
-    add_column(app.pc_view, "Date", COL_DATE, 150);
-    gtk_column_view_sort_by_column(app.pc_view, name, GTK_SORT_ASCENDING);
-    g_signal_connect(app.pc_view, "activate", G_CALLBACK(pc_opened), NULL);
-    g_signal_connect(app.pc_pick, "selection-changed", G_CALLBACK(pc_picked), NULL);
-    add_right_click(app.pc_view, FALSE);
+    app.side[0].view = file_view(&app.side[0].files, &app.side[0].pick);
+    gtk_widget_set_name(GTK_WIDGET(app.side[0].view), "pc-list");
+    GtkColumnViewColumn *name = add_column(app.side[0].view, "Name", COL_NAME, 0);
+    add_column(app.side[0].view, "Size", COL_SIZE, 90);
+    add_column(app.side[0].view, "Date", COL_DATE, 150);
+    gtk_column_view_sort_by_column(app.side[0].view, name, GTK_SORT_ASCENDING);
+    g_signal_connect(app.side[0].view, "activate", G_CALLBACK(pc_opened), NULL);
+    g_signal_connect(app.side[0].pick, "selection-changed", G_CALLBACK(pc_picked), NULL);
+    add_right_click(app.side[0].view, FALSE);
     add(left, bar);
-    add(left, scrolled(app.pc_view));
+    add(left, scrolled(app.side[0].view));
 
     /* Middle: the copy buttons. Right: the CP/M drive. */
     GtkWidget *middle = vbox(), *right = vbox();
@@ -3084,23 +3122,23 @@ static GtkWidget *build_panes(void)
     add(middle, app.mkdir);
 
     bar = hbox();
-    app.drives = GTK_DROP_DOWN(gtk_drop_down_new(NULL, NULL));
-    gtk_widget_set_hexpand(GTK_WIDGET(app.drives), TRUE);
-    g_signal_connect(app.drives, "notify::selected", G_CALLBACK(drive_chosen), NULL);
-    app.refresh = button("Refresh", NULL, G_CALLBACK(refresh_clicked));
+    app.side[1].drives = GTK_DROP_DOWN(gtk_drop_down_new(NULL, NULL));
+    gtk_widget_set_hexpand(GTK_WIDGET(app.side[1].drives), TRUE);
+    g_signal_connect(app.side[1].drives, "notify::selected", G_CALLBACK(drive_chosen), NULL);
+    app.side[1].refresh = button("Refresh", NULL, G_CALLBACK(refresh_clicked));
     add(bar, gtk_label_new("CP/M drive"));
-    add(bar, GTK_WIDGET(app.drives));
-    add(bar, app.refresh);
-    app.cpm_view = file_view(&app.cpm_files, &app.cpm_pick);
-    gtk_widget_set_name(GTK_WIDGET(app.cpm_view), "cpm-list");
-    name = add_column(app.cpm_view, "Name", COL_NAME, 0);
-    add_column(app.cpm_view, "Size", COL_BYTES, 90);
-    add_column(app.cpm_view, "Notes", COL_NOTES, 130);
-    gtk_column_view_sort_by_column(app.cpm_view, name, GTK_SORT_ASCENDING);
-    g_signal_connect(app.cpm_pick, "selection-changed", G_CALLBACK(cpm_picked), NULL);
-    add_right_click(app.cpm_view, TRUE);
+    add(bar, GTK_WIDGET(app.side[1].drives));
+    add(bar, app.side[1].refresh);
+    app.side[1].view = file_view(&app.side[1].files, &app.side[1].pick);
+    gtk_widget_set_name(GTK_WIDGET(app.side[1].view), "cpm-list");
+    name = add_column(app.side[1].view, "Name", COL_NAME, 0);
+    add_column(app.side[1].view, "Size", COL_BYTES, 90);
+    add_column(app.side[1].view, "Notes", COL_NOTES, 130);
+    gtk_column_view_sort_by_column(app.side[1].view, name, GTK_SORT_ASCENDING);
+    g_signal_connect(app.side[1].pick, "selection-changed", G_CALLBACK(cpm_picked), NULL);
+    add_right_click(app.side[1].view, TRUE);
     add(right, bar);
-    add(right, scrolled(app.cpm_view));
+    add(right, scrolled(app.side[1].view));
 
     GtkWidget *rest = hbox();
     gtk_widget_set_hexpand(right, TRUE);
@@ -3462,8 +3500,8 @@ static void fill_look(void)
     GtkWidget *win = app.look_window;
     app.filling_look = TRUE;
     for (int i = 0; i < 4; i++) {
-        GtkWidget *view = i == 0 ? GTK_WIDGET(app.pc_view)
-                        : i == 1 ? GTK_WIDGET(app.cpm_view)
+        GtkWidget *view = i == 0 ? GTK_WIDGET(app.side[0].view)
+                        : i == 1 ? GTK_WIDGET(app.side[1].view)
                         : i == 2 ? app.cmd : NULL;
         for (int j = 0; j < 2; j++) {
             const char *what = j ? "bg" : "fg";
@@ -3647,11 +3685,11 @@ static void save_settings(void)
     g_key_file_set_integer(app.settings, "window", "rows", rows_wanted());
     g_key_file_set_integer(app.settings, "window", "text",
                            gtk_check_button_get_active(GTK_CHECK_BUTTON(app.convert)));
-    g_key_file_set_string(app.settings, "window", "folder", app.folder);
+    g_key_file_set_string(app.settings, "window", "folder", app.side[0].folder);
     save_boot_list();
     save_past();
-    if (app.drive_letter)
-        g_key_file_set_string(app.settings, "window", "drive", app.drive_letter);
+    if (app.side[1].drive_letter)
+        g_key_file_set_string(app.settings, "window", "drive", app.side[1].drive_letter);
     char *path = settings_path(), *dir = g_path_get_dirname(path);
     g_mkdir_with_parents(dir, 0755);
     g_key_file_save_to_file(app.settings, path, NULL);
@@ -3672,10 +3710,10 @@ static gboolean close_window(void)
     g_clear_handle_id(&app.reload_timer, g_source_remove);
     g_clear_handle_id(&app.fit_timer, g_source_remove);
     g_clear_handle_id(&app.hand_over, g_source_remove);
-    g_clear_object(&app.watch);
+    g_clear_object(&app.side[0].watch);
     g_clear_pointer(&app.boot_list, g_ptr_array_unref);
     g_clear_pointer(&app.past, g_ptr_array_unref);
-    g_clear_pointer(&app.url, g_free);
+    g_clear_pointer(&app.side[0].url, g_free);
     log_close();
     g_clear_pointer(&app.where_app, g_free);
     return FALSE;
@@ -3731,7 +3769,7 @@ static void build_window(GtkApplication *gtk)
     g_signal_connect(app.rows, "notify::selected", G_CALLBACK(terminal_resized), NULL);
     gtk_check_button_set_active(GTK_CHECK_BUTTON(app.convert), setting("text", 1));
     apply_look();
-    app.drive_letter = g_key_file_get_string(app.settings, "window", "drive", NULL);
+    app.side[1].drive_letter = g_key_file_get_string(app.settings, "window", "drive", NULL);
     g_signal_connect(app.window, "close-request", G_CALLBACK(close_window), NULL);
 
     char *folder = g_key_file_get_string(app.settings, "window", "folder", NULL);

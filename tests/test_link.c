@@ -82,6 +82,38 @@ static void test_stat(void)
     g_ptr_array_unref(files);
 }
 
+static void test_where(void)
+{
+    /* The Boot prompt wins wherever it appears. */
+    g_assert_cmpint(link_classify("\r\nSCZ180 Boot Loader\r\n\r\nBoot [H=Help]: ", NULL),
+                    ==, WHERE_BOOT);
+    /* A ROM application is forgotten once the loader is back. */
+    g_assert_cmpint(link_classify("\r\nBoot [H=Help]: ", "Forth"), ==, WHERE_BOOT);
+
+    g_assert_cmpint(link_classify("\r\nB>", NULL), ==, WHERE_CPM);
+    /* CP/M 2.2 and Z-System hand over to a CP/M prompt. */
+    g_assert_cmpint(link_classify("\r\nB>", "CP/M 2.2"), ==, WHERE_CPM);
+    g_assert_cmpint(link_classify("\r\nA0>", "Z-System"), ==, WHERE_CPM);
+
+    /*
+     * The Monitor shows the memory bank and '>', so 8E> is also a valid CP/M
+     * prompt for user 8 drive E. Only the loader's "Loading Monitor" tells
+     * them apart, which is why the app name is passed in.
+     */
+    g_assert_cmpint(link_classify("\r\n8E>", "Monitor"), ==, WHERE_MONITOR);
+    g_assert_cmpint(link_classify("\r\n00>", "Monitor"), ==, WHERE_MONITOR);
+    g_assert_cmpint(link_classify("\r\n8E>", NULL), ==, WHERE_CPM);
+
+    g_assert_cmpint(link_classify("\r\nForth\r\n", "Forth"), ==, WHERE_APP);
+    g_assert_cmpint(link_classify("\r\nbootdev: ", NULL), ==, WHERE_BOOTDEV);
+    g_assert_cmpint(link_classify("", NULL), ==, WHERE_UNKNOWN);
+    g_assert_cmpint(link_classify("\r\nCopying files", NULL), ==, WHERE_BUSY);
+
+    char *text = link_where_text(WHERE_APP, "Tasty BASIC");
+    g_assert_cmpstr(text, ==, "Tasty BASIC is running");
+    g_free(text);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -89,5 +121,6 @@ int main(int argc, char **argv)
     g_test_add_func("/text", test_text);
     g_test_add_func("/prompts", test_prompts);
     g_test_add_func("/stat", test_stat);
+    g_test_add_func("/where", test_where);
     return g_test_run();
 }

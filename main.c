@@ -80,6 +80,9 @@ struct Worker {
     gint quit;                  /* atomic */
     GMutex lock;                /* for link, which the window uses only to cancel */
     Link *link;
+    Where said;                 /* what the window was last told, so it is not told twice */
+    char *said_app;
+    gint64 looked;
 };
 
 /* Everything the window has. */
@@ -106,12 +109,16 @@ static struct {
     GtkCssProvider *look_css;
     GtkWidget *look_window;
     gboolean filling_look;
+    /* where the machine is */
+    GtkWidget *where_label;
+    Where where;
+    char *where_app;
     /* command line */
     char *port_option;
     gboolean no_connect;
 } app;
 
-typedef enum { MSG_TEXT, MSG_CONNECTED, MSG_LOST, MSG_PROGRESS, MSG_JOB } MessageKind;
+typedef enum { MSG_TEXT, MSG_CONNECTED, MSG_LOST, MSG_PROGRESS, MSG_JOB, MSG_WHERE } MessageKind;
 typedef struct {
     MessageKind kind;
     int worker;
@@ -119,6 +126,7 @@ typedef struct {
     char *text;
     gsize done, total;
     Job *job;
+    Where where;
 } Message;
 
 static void item_free(Item *i)
@@ -183,12 +191,26 @@ static void on_progress(gsize done, gsize total, gpointer user)
                                .done = done, .total = total });
 }
 
+/* Tell the window where the machine is, when that changes. */
+static void report_where(Worker *w, Link *l)
+{
+    Where now = link_where(l);
+    const char *app_name = link_app(l);
+    if (now == w->said && !g_strcmp0(app_name, w->said_app))
+        return;
+    w->said = now;
+    g_free(w->said_app);
+    w->said_app = g_strdup(app_name);
+    post(w, (Message){ .kind = MSG_WHERE, .where = now, .text = g_strdup(app_name) });
+}
+
 static void worker_step(Worker *w, Link *l)
 {
     Job *j = g_async_queue_try_pop(w->jobs);
     if (j) {
         j->worker = w;
         j->run(j, l);
+        report_where(w, l);
         post(w, (Message){ .kind = MSG_JOB, .job = j });
         return;
     }
@@ -203,6 +225,12 @@ static void worker_step(Worker *w, Link *l)
     }
     if (link_poll(l))
         link_touched(l);
+    /* Working this out means looking over the whole screen, so not every turn. */
+    gint64 t = g_get_monotonic_time();
+    if (t - w->looked > 200000) {
+        w->looked = t;
+        report_where(w, l);
+    }
 }
 
 static gpointer worker_main(gpointer data)
@@ -259,6 +287,7 @@ static void worker_stop(Worker *w)
     g_async_queue_unref(w->jobs);
     g_mutex_clear(&w->lock);
     g_free(w->port);
+    g_free(w->said_app);
     g_free(w);
 }
 
@@ -412,6 +441,11 @@ static void update_buttons(void)
     gtk_widget_set_sensitive(app.get, ready && d && any_chosen(app.cpm_pick));
     gtk_widget_set_visible(app.bar, app.busy);
     gtk_widget_set_visible(app.cancel, app.busy);
+
+    char *where = app.connected ? link_where_text(app.where, app.where_app)
+                                : g_strdup("Not connected");
+    gtk_label_set_text(GTK_LABEL(app.where_label), where);
+    g_free(where);
 
     /* Delete, Rename and View work on the list that was used last. */
     guint n_pc = picked_count(app.pc_pick), n_cpm = picked_count(app.cpm_pick);
@@ -1578,8 +1612,6 @@ static void type_bytes(const char *data, gsize len)
 
 static void takeover_clicked(void) { type_bytes("  ", 2); }
 
-/* --- colours and text size, kept in the [look] part of the settings ------ */
-
 #define TERM_FG "#c8c8c8"
 #define TERM_BG "#000000"
 
@@ -1801,6 +1833,12 @@ static gboolean deliver(gpointer data)
         update_buttons();
         m->job->done(m->job);
         break;
+    case MSG_WHERE:
+        app.where = m->where;
+        g_free(app.where_app);
+        app.where_app = g_steal_pointer(&m->text);
+        update_buttons();
+        break;
     }
     return G_SOURCE_REMOVE;
 }
@@ -1983,6 +2021,21 @@ static GtkWidget *build_top(void)
     for (GtkWidget *w = gtk_widget_get_first_child(top); w; w = gtk_widget_get_next_sibling(w))
         gtk_widget_set_valign(w, GTK_ALIGN_CENTER);
     return top;
+}
+
+/* Where the machine is, worked out from its console. */
+static GtkWidget *build_where(void)
+{
+    GtkWidget *row = hbox();
+    app.where_label = gtk_label_new("Not connected");
+    gtk_label_set_xalign(GTK_LABEL(app.where_label), 0);
+    gtk_widget_set_hexpand(app.where_label, TRUE);
+    set_tip(app.where_label, "What the machine is doing now, worked out from its console");
+    add(row, gtk_label_new("Machine:"));
+    add(row, app.where_label);
+    for (GtkWidget *w = gtk_widget_get_first_child(row); w; w = gtk_widget_get_next_sibling(w))
+        gtk_widget_set_valign(w, GTK_ALIGN_CENTER);
+    return row;
 }
 
 static GtkWidget *build_panes(void)
@@ -2367,6 +2420,7 @@ static gboolean close_window(void)
     g_clear_handle_id(&app.reload_timer, g_source_remove);
     g_clear_handle_id(&app.fit_timer, g_source_remove);
     g_clear_object(&app.watch);
+    g_clear_pointer(&app.where_app, g_free);
     return FALSE;
 }
 
@@ -2395,6 +2449,7 @@ static void build_window(GtkApplication *gtk)
     gtk_widget_set_margin_top(main, 8);
     gtk_widget_set_margin_bottom(main, 8);
     add(main, build_top());
+    add(main, build_where());
     add(upper, build_panes());
     add(upper, build_status());
     app.split = gtk_paned_new(GTK_ORIENTATION_VERTICAL);

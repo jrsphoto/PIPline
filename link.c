@@ -27,6 +27,7 @@ static const int gaps_us[] = { 2000, 4000, 8000 };
 #define TEMP_NAME "CPMXFER"         /* a free extension is added: CPMXFER.T00 and on */
 #define MAX_FILE (8u << 20)         /* CP/M 2.2 and 3 hold at most 8 MB in one file */
 #define TAIL 400
+#define WATCH 600                   /* enough to hold a whole loader message */
 
 struct Link {
     int fd;
@@ -35,6 +36,8 @@ struct Link {
     gint cancel;                /* atomic */
     char *dead;                 /* why the port stopped working */
     GString *tail;              /* the last characters the machine sent */
+    GString *watch;             /* the same, for noticing what the loader started */
+    char *app;                  /* ROM application the loader last said it started */
     GPtrArray *drives;
     char rom;                   /* letter of the ROM disk */
     gboolean stale;             /* the drive letters must be read again */
@@ -182,6 +185,7 @@ Link *link_open(const char *port, LinkText on_text, gpointer user, GError **erro
     l->on_text = on_text;
     l->user = user;
     l->tail = g_string_new(NULL);
+    l->watch = g_string_new(NULL);
     l->stale = TRUE;
     return l;
 }
@@ -192,6 +196,8 @@ void link_close(Link *l)
         return;
     close(l->fd);
     g_string_free(l->tail, TRUE);
+    g_string_free(l->watch, TRUE);
+    g_free(l->app);
     g_clear_pointer(&l->drives, g_ptr_array_unref);
     g_free(l->dead);
     g_free(l);
@@ -421,6 +427,60 @@ gboolean link_ends_in_prompt(const char *text)
                    "(?:\\d{1,2}[A-P]|[A-P]\\d{0,2})(?::[^>\\s]*)?>\\s*$", text);
 }
 
+/* --- where the machine is ------------------------------------------------ */
+
+/*
+ * These are all printed by RomWBW's own loader (Source/HBIOS/romldr.asm), so
+ * they are the same on any build: str_prompt, str_load, str_boot1, str_reboot.
+ * The Monitor's "Monitor Ready" comes from dbgmon.asm.
+ */
+#define BOOT_PROMPT "Boot \\[H=Help\\]:\\s*$"
+#define MON_PROMPT  "(?:^|[\\r\\n])[0-9A-F]{2}>\\s*$"
+
+/* ROM applications that hand over to a CP/M prompt, so WHERE_CPM is right. */
+static gboolean app_is_cpm(const char *app)
+{
+    return app && (!strcmp(app, "CP/M 2.2") || !strcmp(app, "Z-System"));
+}
+
+Where link_classify(const char *screen, const char *app)
+{
+    if (matches(BOOT_PROMPT, screen))
+        return WHERE_BOOT;
+    /* Fuzix asks which partition holds the files. */
+    if (matches("(?:^|[\\r\\n])bootdev:\\s*$", screen))
+        return WHERE_BOOTDEV;
+    if (app && !app_is_cpm(app)) {
+        if (!strcmp(app, "Monitor") && matches(MON_PROMPT, screen))
+            return WHERE_MONITOR;
+        return WHERE_APP;
+    }
+    if (link_ends_in_prompt(screen))
+        return WHERE_CPM;
+    return blank(screen) ? WHERE_UNKNOWN : WHERE_BUSY;
+}
+
+char *link_where_text(Where w, const char *app)
+{
+    switch (w) {
+    case WHERE_BOOT:
+        return g_strdup("At the Boot prompt");
+    case WHERE_CPM:
+        return g_strdup("At a CP/M prompt");
+    case WHERE_MONITOR:
+        return g_strdup("In the Monitor");
+    case WHERE_APP:
+        return app ? g_strdup_printf("%s is running", app) : g_strdup("A ROM program is running");
+    case WHERE_BOOTDEV:
+        return g_strdup("Fuzix is asking which partition to use");
+    case WHERE_BUSY:
+        return g_strdup("A program is running");
+    default:
+        return g_strdup("Nothing on the screen yet");
+    }
+}
+
+
 /* --- reading and typing -------------------------------------------------- */
 
 static void add_text(GString *s, const guint8 *p, gsize n)
@@ -429,6 +489,39 @@ static void add_text(GString *s, const guint8 *p, gsize n)
         if (p[i])
             g_string_append_c(s, p[i]);
 }
+
+/*
+ * Notice what the loader says it is doing. The loader prints "Loading <name>"
+ * from the same table that makes its menu, so this is the only reliable way to
+ * know that the Monitor, and not CP/M, is at the other end of a prompt.
+ */
+static void watch_text(Link *l, const guint8 *p, gsize n)
+{
+    add_text(l->watch, p, n);
+    if (l->watch->len > WATCH)
+        g_string_erase(l->watch, 0, l->watch->len - WATCH);
+    char *text = strip_ansi(l->watch->str);
+    GMatchInfo *m = NULL;
+    if (g_regex_match(regex("Loading ([^\\r\\n]*)", 0), text, 0, &m)) {
+        char *name = g_match_info_fetch(m, 1);
+        /* The name is followed by progress dots, with no newline after them. */
+        g_strchomp(name);
+        for (char *end = name + strlen(name); end > name && end[-1] == '.'; end--)
+            end[-1] = 0;
+        g_free(l->app);
+        l->app = name;
+        g_string_truncate(l->watch, 0);
+    }
+    g_clear_pointer(&m, g_match_info_free);
+    /* Back at the loader, or into an operating system: no ROM application now. */
+    if (matches("Booting Disk Unit \\d+|Restarting System|Boot \\[H=Help\\]:", text)) {
+        g_clear_pointer(&l->app, g_free);
+        g_string_truncate(l->watch, 0);
+    }
+    g_free(text);
+}
+
+const char *link_app(Link *l) { return l->app; }
 
 /* Read what has arrived, show it in the terminal, and add it to out. */
 static gsize read_text(Link *l, GString *out)
@@ -440,6 +533,7 @@ static gsize read_text(Link *l, GString *out)
     add_text(l->tail, buf, n);
     if (l->tail->len > TAIL)
         g_string_erase(l->tail, 0, l->tail->len - TAIL);
+    watch_text(l, buf, n);
     if (out)
         add_text(out, buf, n);
     l->on_text(buf, n, l->user);
@@ -495,6 +589,14 @@ gboolean link_at_prompt(Link *l)
     gboolean yes = link_ends_in_prompt(t);
     g_free(t);
     return yes;
+}
+
+Where link_where(Link *l)
+{
+    char *t = screen_tail(l, NULL);
+    Where w = link_classify(t, l->app);
+    g_free(t);
+    return w;
 }
 
 /* Type like a person: one key, then wait for its echo. */
@@ -561,22 +663,38 @@ static char *wait_prompt(Link *l, double quiet, GError **error)
 
 #define AT_BOOT "The machine is at the Boot prompt. Start CP/M first: type C in the terminal."
 
-/* Make sure CP/M is waiting for a command, without disturbing a program. */
+/*
+ * Make sure CP/M is waiting for a command, without disturbing a program.
+ *
+ * The one case this cannot catch is connecting while the machine is already in
+ * the Monitor: with no "Loading Monitor" seen, 8E> is indistinguishable from a
+ * CP/M prompt for user 8 drive E. CP/M commands typed there do no harm, they
+ * are simply not understood.
+ */
 static gboolean need_prompt(Link *l, GError **error)
 {
     read_text(l, NULL);
-    char *tail = screen_tail(l, NULL);
-    gboolean boot = matches("Boot \\[H=Help\\]:\\s*$", tail);
-    gboolean busy = !blank(tail) && !link_ends_in_prompt(tail);
-    g_free(tail);
-    if (boot) {
+    switch (link_where(l)) {
+    case WHERE_BOOT:
         FAIL(error, AT_BOOT);
         return FALSE;
-    }
-    if (busy) {
+    case WHERE_MONITOR:
+        FAIL(error, "The machine is in the Monitor. Its prompt looks like a CP/M prompt, but "
+                    "CP/M commands do not work there. Type B in the terminal to get back to the "
+                    "Boot prompt, then start CP/M.");
+        return FALSE;
+    case WHERE_BOOTDEV:
+        FAIL(error, "Fuzix is asking which partition to use. PIPLine copies files to CP/M.");
+        return FALSE;
+    case WHERE_APP:
+        FAIL(error, "%s is running on the machine, not CP/M. Leave it first.", l->app);
+        return FALSE;
+    case WHERE_BUSY:
         FAIL(error, "The machine is not at a CP/M prompt. Finish the program that is running, "
                     "or clear the line you started, then try again.");
         return FALSE;
+    default:
+        break;                      /* already at a CP/M prompt, or nothing on the screen */
     }
     g_string_truncate(l->tail, 0);
     write_byte(l, '\r');
@@ -584,10 +702,10 @@ static gboolean need_prompt(Link *l, GError **error)
     while (now() < end) {
         if (!carry_on(l, error))
             return FALSE;
-        if (!read_text(l, NULL) && link_at_prompt(l))
+        if (!read_text(l, NULL) && link_where(l) == WHERE_CPM)
             return TRUE;
     }
-    tail = screen_tail(l, NULL);
+    char *tail = screen_tail(l, NULL);
     if (strstr(tail, "Boot ["))
         FAIL(error, AT_BOOT);
     else if (!blank(tail))
@@ -1155,3 +1273,4 @@ gboolean link_rename(Link *l, const Drive *d, const char *from, const char *to, 
         FAIL(error, "CP/M did not rename it.");
     return ok;
 }
+

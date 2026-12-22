@@ -29,6 +29,24 @@ typedef struct {
     gboolean read_only, system;
 } CpmFile;
 
+/*
+ * Where the machine is. The window shows this and switches buttons on and off.
+ *
+ * WHERE_MONITOR has to be told apart from WHERE_CPM by what the loader said it
+ * started, not by the prompt. The Monitor prints the memory bank as two hex
+ * digits and then '>', so its prompt reads as 8E>, which is exactly the shape
+ * of a CP/M prompt for user 8 drive E.
+ */
+typedef enum {
+    WHERE_UNKNOWN,              /* nothing on the screen yet, or cannot tell */
+    WHERE_BUSY,                 /* something is running: the last line is not a prompt */
+    WHERE_BOOT,                 /* the RomWBW loader, at Boot [H=Help]: */
+    WHERE_CPM,                  /* a CP/M, ZSDOS or ZPM3 command prompt */
+    WHERE_MONITOR,              /* the RomWBW Monitor */
+    WHERE_APP,                  /* another ROM application: Forth, a BASIC, and so on */
+    WHERE_BOOTDEV,              /* Fuzix, asking bootdev: */
+} Where;
+
 /* Ports. Text and names. These need no machine. */
 char **link_find_ports(void);
 char *link_cpm_name(const char *name, GHashTable *taken);
@@ -36,7 +54,8 @@ GBytes *link_to_cpm_text(GBytes *data);
 GBytes *link_from_cpm_text(GBytes *data);
 gboolean link_ends_in_prompt(const char *text);
 GPtrArray *link_parse_files(const char *stat_output, char letter);
-
+Where link_classify(const char *screen, const char *app);
+char *link_where_text(Where w, const char *app);
 Drive *drive_copy(const Drive *d);
 void drive_free(Drive *d);
 gboolean drive_is_rom(const Drive *d);
@@ -52,6 +71,8 @@ gboolean link_poll(Link *l);                    /* TRUE if a new line came in */
 void link_write(Link *l, const void *data, gsize len);
 void link_touched(Link *l);                     /* the user typed something */
 gboolean link_at_prompt(Link *l);
+Where link_where(Link *l);                      /* no typing: reads the screen */
+const char *link_app(Link *l);                  /* ROM application started, or NULL */
 
 /* Jobs. Each one wants the machine at a CP/M prompt. */
 GPtrArray *link_read_drives(Link *l, GError **error);

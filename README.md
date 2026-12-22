@@ -51,6 +51,13 @@ group (Arch) or the `dialout` group (Debian, Ubuntu).
 3. Select files and press **Copy to CP/M** or **Copy to PC**. Hold Ctrl or
    Shift to select more than one.
 
+The line under the buttons says what the machine is doing: at the Boot prompt,
+at a CP/M prompt, in the Monitor, running a ROM program, or busy. It works this
+out from the console, and it matters, because the Monitor shows the memory bank
+and a `>`, so its prompt reads as `8E>` and looks exactly like a CP/M prompt for
+user 8 drive E. PIPLine tells them apart by watching the loader say which
+program it started, and it will not type CP/M commands into the Monitor.
+
 You can see each CP/M command in the terminal as PIPLine types it.
 
 * It asks before it replaces a file. The new file goes over under a spare

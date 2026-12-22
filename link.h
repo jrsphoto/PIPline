@@ -72,6 +72,7 @@ Where link_classify(const char *screen, const char *app);
 char *link_where_text(Where w, const char *app);
 GPtrArray *link_parse_boot_help(const char *help_output);
 GPtrArray *link_parse_slices(const char *slice_output);
+gboolean link_line_wrong(const char *said);     /* a line Forth or BASIC refused */
 const char *link_leave_text(const char *app);   /* what leaves a ROM app, or NULL */
 
 BootItem *boot_item_new(void);
@@ -115,6 +116,14 @@ gboolean link_boot_go(Link *l, const BootItem *b, GError **error);
  */
 void link_set_keys(Link *l, LinkKeys keys, gpointer user);
 char *link_run(Link *l, const char *text, gboolean *came_back, GError **error);
+
+/*
+ * Type a text file in, line by line, as if the person typed it. For Forth and
+ * the BASICs, where there is no file to copy. Stops at the first line the
+ * machine answers with an error.
+ */
+gboolean link_type_file(Link *l, GBytes *text, LinkProgress progress, gpointer user,
+                        GError **error);
 
 /* Jobs. Each one wants the machine at a CP/M prompt. */
 GPtrArray *link_read_drives(Link *l, GError **error);

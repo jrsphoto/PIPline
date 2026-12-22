@@ -93,7 +93,7 @@ static struct {
     GtkWindow *window;
     GtkDropDown *ports, *drives, *rows;
     GtkWidget *connect, *takeover, *convert, *path, *refresh, *send, *get, *cancel, *bar, *status;
-    GtkWidget *side_label, *del, *ren, *view, *mkdir, *pc_menu, *cpm_menu;
+    GtkWidget *side_label, *del, *ren, *view, *mkdir, *pc_menu, *cpm_menu, *type_in;
     gboolean cpm_side;                  /* Delete, Rename and View work on the CP/M list */
     GtkWidget *panes, *split, *term_area, *term, *term_size;
     GtkColumnView *pc_view, *cpm_view;
@@ -466,6 +466,8 @@ static void update_buttons(void)
     gtk_widget_set_sensitive(GTK_WIDGET(app.drives), ready);
     gtk_widget_set_sensitive(app.send, ready && d && !drive_is_rom(d) && any_chosen(app.pc_pick));
     gtk_widget_set_sensitive(app.get, ready && d && any_chosen(app.cpm_pick));
+    Row *one = picked_one(app.pc_pick);
+    gtk_widget_set_sensitive(app.type_in, ready && one && !one->folder);
     gtk_widget_set_visible(app.bar, app.busy);
     gtk_widget_set_visible(app.cancel, app.busy);
 
@@ -2103,6 +2105,62 @@ static gboolean term_fits(void)
     return fit;
 }
 
+/* --- typing a file into Forth or a BASIC --------------------------------- */
+
+static void run_type(Job *j, Link *l)
+{
+    link_type_file(l, j->data, on_progress, j, &j->error);
+    link_cancel(l, FALSE);
+}
+
+static void done_type(Job *j)
+{
+    if (j->error && g_error_matches(j->error, LINK_ERROR, LINK_CANCELLED))
+        say("Stopped typing. What went in is still there.");
+    else if (j->error)
+        complain(j->error->message);
+    else
+        say("Typed it all in.");
+}
+
+/*
+ * No file is copied: the lines go in as if they were typed, which is how Forth
+ * and the BASICs in the ROM take a program when there is no disk to load from.
+ */
+static void type_file(void)
+{
+    Row *r = picked_one(app.pc_pick);
+    if (!r || r->folder || !app.connected || app.busy)
+        return;
+    char *body = NULL;
+    gsize n = 0;
+    GError *e = NULL;
+    if (!g_file_get_contents(r->path, &body, &n, &e)) {
+        complain(e->message);
+        g_clear_error(&e);
+        return;
+    }
+    guint lines = 0;
+    for (gsize i = 0; i < n; i++)
+        lines += body[i] == '\n';
+    char *where = link_where_text(app.where, app.where_app);
+    char *text = g_strdup_printf(
+        "%u lines go in one at a time, as if you typed them. No file is copied.\n\n"
+        "The machine: %s\n\nIt stops at the first line the machine does not like.",
+        lines, where);
+    char *title = g_strdup_printf("Type %s into the machine?", r->name);
+    if (confirm(title, text, NULL, "Type it in")) {
+        Job *j = job_new(run_type, done_type);
+        j->data = g_bytes_new_take(g_steal_pointer(&body), n);
+        j->label = g_strdup_printf("Typing %s", r->name);
+        start(j->label, j);
+    }
+    g_free(title);
+    g_free(text);
+    g_free(where);
+    g_free(body);
+}
+
 /* --- keeping the terminal text ------------------------------------------ */
 
 #define LOG_MAX (4 << 20)       /* one old log is kept when it passes this */
@@ -2669,9 +2727,14 @@ static GtkWidget *build_panes(void)
     GtkWidget *middle = vbox(), *right = vbox();
     app.send = button("Copy to CP/M  →", NULL, G_CALLBACK(copy_to_cpm));
     app.get = button("←  Copy to PC", NULL, G_CALLBACK(copy_to_pc));
+    app.type_in = button("Type the file in  →",
+                         "Types a text file into Forth or a BASIC on the machine, one line at a "
+                         "time, as if you typed it. Nothing is copied and no drive is used.",
+                         G_CALLBACK(type_file));
     gtk_widget_set_valign(middle, GTK_ALIGN_CENTER);
     add(middle, app.send);
     add(middle, app.get);
+    add(middle, app.type_in);
     GtkWidget *line = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
     gtk_widget_set_margin_top(line, 12);
     gtk_widget_set_margin_bottom(line, 6);

@@ -180,6 +180,28 @@ slice at about 15 seconds.
 Nothing here is unit tested: it needs a live `Link`, and the parsing it leans on
 is covered by the `link_classify` cases.
 
+### Typing a file in
+
+`link_type_file` types a text file line by line for Forth and the BASICs, where
+there is no file to copy. `type_line` sends one line through `type_text`, which
+already waits for each character's echo, then waits for the interpreter.
+
+Deciding when the interpreter is ready is the whole difficulty. Forth prints
+`ok ` after a line it interpreted, which is the quickest and surest sign, so
+that is preferred; but it prints nothing in the middle of a colon definition
+spread over several lines, and BASIC prints nothing when it stores a numbered
+line. `LINE_QUIET` seconds of silence is the fallback. A Forth word that
+computes silently for longer than that and then prints will have the next line
+typed into it and lose characters.
+
+`link_line_wrong` holds the error wordings, each taken from the relevant source
+file and named in a comment. The rules differ by interpreter and cannot be one
+list: Nascom BASIC prints its error **and then** `Ok`, so a named error has to
+win outright, while a bare word ending in `?` is only an error when no `ok`
+follows, since Forth's `ABORT` never prints one. A program printing something
+like `Ready?` on its own line is still a false positive; that is a known limit,
+not a bug to chase.
+
 ## Threads
 
 Two, and only two.

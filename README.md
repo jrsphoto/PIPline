@@ -67,6 +67,20 @@ You can see each CP/M command in the terminal as PIPLine types it.
 * Names that do not fit CP/M are shortened. It shows you the new names first.
 * **Convert text files** changes the line ends in plain text, both ways. It
   does not change programs. Turn it off to get an exact copy.
+* **Type the file in** sends a text file to Forth or a BASIC the way you would
+  type it, one line at a time. Nothing is copied and no drive is used, so it
+  works with the Forth and the BASICs in the ROM, where there is no disk to
+  load from. It asks first, and the question says where the machine is, so you
+  can catch it if the machine is at a CP/M prompt instead.
+  * It waits for each line to be dealt with before sending the next. Pasting
+    into the terminal instead would lose characters, because the machine has
+    almost no room to hold what arrives.
+  * It stops at the first line the machine refuses, and says which line it was
+    and what the machine said. It knows the wording of the ROM Forth, Nascom
+    BASIC and Tasty BASIC. It cannot tell an `ABORT"` message, or a program's
+    own output, from ordinary text.
+  * Tabs become single spaces, because Forth splits words on spaces only and a
+    tab would become part of a word. A tab inside a string is changed with them.
 * **View**, **Rename**, **Delete** and **New folder** in the middle work on
   the list you used last. The line above them says which. They are also in
   the right-click menu, with Copy. Right-click on a selected file to keep the

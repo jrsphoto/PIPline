@@ -1673,3 +1673,128 @@ char *link_run(Link *l, const char *text, gboolean *came_back, GError **error)
         cpm_error(&clean, error);
     return clean;
 }
+
+/* --- typing a file in ---------------------------------------------------- */
+
+/*
+ * What the ROM Forth and BASICs say when a line is wrong, from their own
+ * source:
+ *   CamelForth types the word it did not know and then '?'
+ *     (Source/Forth/camel80h.azm, INTER5).
+ *   Nascom BASIC prints '?', the message, then ' Error' (nascom.asm, ERROR:).
+ *     That build has the long messages, not the two letter codes.
+ *   Tasty BASIC answers WHAT?, HOW? or SORRY (TastyBasic/src/tastybasic.asm).
+ *
+ * Nothing can be done about an ABORT" message or a program's own output. Those
+ * are just text, and there is no way to know they mean trouble.
+ */
+/* Nascom BASIC: '?', the message, then " Error". It then says Ok again. */
+#define WRONG_BASIC "\\?[^\\r\\n]{0,40}Error"
+/* Tasty BASIC's third answer. All three of its messages are in capitals. */
+#define WRONG_SORRY "(?:^|[\\r\\n])\\s*SORRY"
+/*
+ * CamelForth types the word it did not know, then '?', then CR, with nothing
+ * in between. Tasty BASIC's WHAT? and HOW? look the same. Requiring the line
+ * end straight after the '?' keeps out a program printing "your name? ".
+ */
+#define WRONG_WORD "(?:^|[\\r\\n ])\\S*\\?[\\r\\n]"
+
+gboolean link_line_wrong(const char *said)
+{
+    /* A named error wins outright: BASIC prints one and then says Ok again. */
+    if (matches(WRONG_BASIC, said) || matches(WRONG_SORRY, said))
+        return TRUE;
+    /*
+     * The bare word and '?' is harder, because it is also what a program prints
+     * when it asks a question. An ok at the end settles it: a word Forth does
+     * not know runs ABORT, which starts the loop again without printing one.
+     */
+    if (matches("\\b[Oo]k\\s*$", said))
+        return FALSE;
+    return matches(WRONG_WORD, said);
+}
+
+/* Silence after a line that is taken to mean it is ready for the next one. */
+#define LINE_QUIET 1.0
+
+/*
+ * Type one line and wait for whatever is listening to deal with it.
+ *
+ * Forth says "ok " after a line it interpreted, which is the quickest and
+ * surest sign it is ready, so that is preferred. It says nothing at all in the
+ * middle of a colon definition spread over several lines, and BASIC says
+ * nothing when it stores a numbered line, so silence is the fallback.
+ */
+static char *type_line(Link *l, const char *line, GError **error)
+{
+    type_text(l, line);
+    write_byte(l, '\r');
+    GString *said = g_string_new(NULL);
+    double last = now();
+    while (carry_on(l, error)) {
+        if (read_text(l, said)) {
+            last = now();
+            if (matches("\\b[Oo]k\\s*$", said->str))
+                break;
+        } else if (now() - last > LINE_QUIET) {
+            break;
+        }
+    }
+    if (!carry_on(l, NULL)) {
+        g_string_free(said, TRUE);
+        return NULL;
+    }
+    return g_string_free(said, FALSE);
+}
+
+gboolean link_type_file(Link *l, GBytes *text, LinkProgress progress, gpointer user,
+                        GError **error)
+{
+    gsize n;
+    const guint8 *p = g_bytes_get_data(text, &n);
+    if (!is_text(p, n)) {
+        FAIL(error, "That is not a plain text file, so it cannot be typed in.");
+        return FALSE;
+    }
+    read_text(l, NULL);
+    if (link_where(l) == WHERE_BUSY) {
+        FAIL(error, "The machine is in the middle of something. Wait for it to finish, or clear "
+                    "the line you started in the terminal, then try again.");
+        return FALSE;
+    }
+    l->stale = TRUE;
+
+    char *body = g_strndup((const char *)p, n);
+    char **lines = g_strsplit(body, "\n", -1);
+    g_free(body);
+    guint total = g_strv_length(lines);
+    /* A file that ends in a newline leaves one empty line. Do not type it. */
+    while (total && !*g_strchomp(lines[total - 1]))
+        total--;
+
+    gboolean ok = TRUE;
+    for (guint i = 0; i < total && ok; i++) {
+        char *line = g_strchomp(lines[i]);          /* also drops the CR of a CRLF file */
+        /* Forth splits words on spaces only, so a tab would become part of a
+         * word. One space is the right swap; a tab inside a string is changed
+         * with it, which is the price. */
+        for (char *t = line; *t; t++)
+            if (*t == '\t')
+                *t = ' ';
+        char *said = type_line(l, line, error);
+        if (!said) {
+            ok = FALSE;
+            break;
+        }
+        if (link_line_wrong(said)) {
+            FAIL(error, "Line %u stopped it:\n\n    %s\n\nThe machine said:%s",
+                 i + 1, line, g_strchomp(said));
+            ok = FALSE;
+        }
+        g_free(said);
+        if (ok && progress)
+            progress(i + 1, total, user);
+    }
+    g_strfreev(lines);
+    return ok;
+}

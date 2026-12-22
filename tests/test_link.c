@@ -144,6 +144,25 @@ static void test_leave(void)
     g_assert_null(link_leave_text(NULL));
 }
 
+static void test_line_wrong(void)
+{
+    /* CamelForth types the word it did not know, then '?'. */
+    g_assert_true(link_line_wrong(" SQUARE?\r\n"));
+    /* Nascom BASIC, built here with the long messages, not the two letter codes. */
+    g_assert_true(link_line_wrong("\r\n?Syntax Error\r\nOk\r\n"));
+    /* Tasty BASIC, all in capitals. */
+    g_assert_true(link_line_wrong("WHAT?\r"));
+    g_assert_true(link_line_wrong("HOW?\r"));
+    g_assert_true(link_line_wrong("SORRY\r"));
+
+    /* A line that went in. Forth says ok, BASIC stores it without a word. */
+    g_assert_false(link_line_wrong(" \r\nok "));
+    g_assert_false(link_line_wrong(""));
+    g_assert_false(link_line_wrong("\r\nOk\r\n"));
+    /* A question mark inside what the program itself printed is not an error. */
+    g_assert_false(link_line_wrong("\r\nWhat is your name? \r\n"));
+}
+
 static const BootItem *find_key(GPtrArray *items, char key)
 {
     for (guint i = 0; i < items->len; i++)
@@ -214,6 +233,7 @@ int main(int argc, char **argv)
     g_test_add_func("/stat", test_stat);
     g_test_add_func("/where", test_where);
     g_test_add_func("/leave", test_leave);
+    g_test_add_func("/line-wrong", test_line_wrong);
     g_test_add_func("/boot-help", test_boot_help);
     g_test_add_func("/slices", test_slices);
     return g_test_run();

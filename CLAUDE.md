@@ -217,7 +217,14 @@ the port.
 pane positions, last folder, last drive, tooltips), a `look` group (per area
 fg, bg, size, and the terminal `fit` flag), a `boot` group whose `targets` is a
 string list of `command|name|answer`, and a `command` group whose `past` is the
-last 50 lines typed at the machine, newest first. Written on close by
+last 50 lines typed at the machine, newest first. The terminal log, when it is
+switched on, goes to `$XDG_STATE_HOME/rcbus/pipline.log`.
+
+`areas[]` drives the Config window and `apply_look`. Its order matters: the two
+file lists must stay at 0 and 1, `cmd` is 2 and `term` is 3, and `look_size`
+indexes straight into it. Adding an area means extending the loops in
+`show_look` and `fill_look` and moving the fixed grid rows of the tick boxes
+below them. Written on close by
 `save_settings`. New settings go in the same file, and anything user-visible
 gets a control in the Config window built by `show_look`.
 

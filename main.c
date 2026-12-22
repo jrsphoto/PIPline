@@ -117,6 +117,7 @@ static struct {
     GPtrArray *past;                    /* lines typed before, newest first */
     int past_at;                        /* where up and down have walked to */
     gboolean take_keys;                 /* a typed line is running: keys go through */
+    FILE *log;                          /* the terminal text, when it is being kept */
     guint hand_over;                    /* timer that gives the terminal the keyboard */
     /* the loader */
     GtkDropDown *boots;
@@ -2074,6 +2075,7 @@ static void show_boot_setup(void)
 static const struct { const char *key, *title, *fg, *bg; int size; } areas[] = {
     { "pc", "This PC list", NULL, NULL, 10 },
     { "cpm", "CP/M drive list", NULL, NULL, 10 },
+    { "cmd", "Type to the machine", NULL, NULL, 10 },
     { "term", "Terminal", TERM_FG, TERM_BG, 14 },
 };
 
@@ -2099,6 +2101,136 @@ static gboolean term_fits(void)
     gboolean fit = !v || strcmp(v, "false");
     g_free(v);
     return fit;
+}
+
+/* --- keeping the terminal text ------------------------------------------ */
+
+#define LOG_MAX (4 << 20)       /* one old log is kept when it passes this */
+
+static char *log_path(void)
+{
+    return g_build_filename(g_get_user_state_dir(), "rcbus", "pipline.log", NULL);
+}
+
+static gboolean log_wanted(void)
+{
+    return g_key_file_get_boolean(app.settings, "window", "log", NULL);
+}
+
+static void log_close(void)
+{
+    if (app.log) {
+        fclose(app.log);
+        app.log = NULL;
+    }
+}
+
+/* Everything the machine sends, as it is shown in the terminal. */
+static void log_open(void)
+{
+    log_close();
+    if (!log_wanted())
+        return;
+    char *path = log_path(), *dir = g_path_get_dirname(path);
+    g_mkdir_with_parents(dir, 0755);
+    g_free(dir);
+    /* Keep one old log rather than letting it grow without end. */
+    struct stat st;
+    if (stat(path, &st) == 0 && st.st_size > LOG_MAX) {
+        char *old = g_strconcat(path, ".old", NULL);
+        g_rename(path, old);
+        g_free(old);
+    }
+    app.log = fopen(path, "a");
+    if (!app.log) {
+        char *text = g_strdup_printf("Cannot write the log at %s: %s", path, g_strerror(errno));
+        say(text);
+        g_free(text);
+    }
+    g_free(path);
+}
+
+static void log_text(const char *text, gsize len)
+{
+    if (app.log && len) {
+        fwrite(text, 1, len, app.log);
+        fflush(app.log);        /* so the log is still useful after a crash */
+    }
+}
+
+/* A line in the log saying a new session started. */
+static void log_session(const char *port)
+{
+    if (!app.log)
+        return;
+    char *when = g_date_time_format_iso8601(g_date_time_new_now_local());
+    fprintf(app.log, "\n--- PIPLine %s %s ---\n", when ? when : "", port ? port : "");
+    fflush(app.log);
+    g_free(when);
+}
+
+static void log_toggled(GtkCheckButton *b)
+{
+    g_key_file_set_boolean(app.settings, "window", "log",
+                           gtk_check_button_get_active(GTK_CHECK_BUTTON(b)));
+    log_open();
+    if (log_wanted() && app.log) {
+        log_session(app.worker ? app.worker->port : NULL);
+        char *path = log_path(), *text = g_strdup_printf("Writing the terminal text to %s", path);
+        say(text);
+        g_free(text);
+        g_free(path);
+    }
+}
+
+/* --- saving what is on the terminal now ---------------------------------- */
+
+static void saved_text(GObject *dialog, GAsyncResult *result, gpointer user)
+{
+    (void)user;
+    GError *e = NULL;
+    GFile *f = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(dialog), result, NULL);
+    if (!f)
+        return;
+    GFileOutputStream *out = g_file_replace(f, NULL, FALSE, G_FILE_CREATE_NONE, NULL, &e);
+    if (out) {
+        vte_terminal_write_contents_sync(VTE_TERMINAL(app.term), G_OUTPUT_STREAM(out),
+                                         VTE_WRITE_DEFAULT, NULL, &e);
+        g_output_stream_close(G_OUTPUT_STREAM(out), NULL, e ? NULL : &e);
+        g_object_unref(out);
+    }
+    char *path = g_file_get_path(f);
+    if (e) {
+        char *text = g_strdup_printf("Cannot write %s: %s", path, e->message);
+        complain(text);
+        g_free(text);
+    } else {
+        char *text = g_strdup_printf("Saved the terminal text to %s", path);
+        say(text);
+        g_free(text);
+    }
+    g_clear_error(&e);
+    g_free(path);
+    g_object_unref(f);
+}
+
+/* Everything the terminal still holds, scrollback included. */
+static void save_text(void)
+{
+    GDateTime *t = g_date_time_new_now_local();
+    char *stamp = g_date_time_format(t, "%Y-%m-%d-%H%M");
+    char *name = g_strdup_printf("pipline-%s.txt", stamp);
+    GtkFileDialog *d = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(d, "Save the terminal text");
+    gtk_file_dialog_set_initial_name(d, name);
+    GFile *here = g_file_new_for_path(app.folder);
+    gtk_file_dialog_set_initial_folder(d, here);
+    gtk_file_dialog_save(d, app.window, NULL, saved_text, NULL);
+    g_object_unref(here);
+    g_object_unref(d);
+    g_free(name);
+    g_free(stamp);
+    g_date_time_unref(t);
 }
 
 /* --- the terminal -------------------------------------------------------- */
@@ -2130,6 +2262,7 @@ static void terminal_show(GBytes *bytes)
             g_string_append_c(out, p[i]);
     }
     vte_terminal_feed(VTE_TERMINAL(app.term), out->str, out->len);
+    log_text(out->str, out->len);
     g_string_free(out, TRUE);
 }
 
@@ -2147,7 +2280,7 @@ static gboolean terminal_fit(gpointer user)
     if (!term_fits()) {
         /* The size chosen in Config. Like any terminal, it fills the pane and the
            columns and lines are what fit. */
-        pango_font_description_set_size(font, look_size(2) * PANGO_SCALE);
+        pango_font_description_set_size(font, look_size(3) * PANGO_SCALE);
         vte_terminal_set_font(t, font);
         gtk_widget_set_halign(app.term, GTK_ALIGN_FILL);
         gtk_widget_set_valign(app.term, GTK_ALIGN_FILL);
@@ -2265,6 +2398,7 @@ static gboolean deliver(gpointer data)
         break;
     case MSG_CONNECTED:
         app.connected = TRUE;
+        log_session(app.worker->port);
         gtk_widget_grab_focus(app.term);
         read_drives(TRUE);
         break;
@@ -2769,6 +2903,7 @@ static void fill_past(void)
 static GtkWidget *build_command(void)
 {
     GtkWidget *row = hbox();
+    gtk_widget_set_name(row, "cmd-row");
     app.cmd = gtk_entry_new();
     gtk_widget_set_hexpand(app.cmd, TRUE);
     gtk_entry_set_placeholder_text(GTK_ENTRY(app.cmd), "A line for the machine");
@@ -2869,6 +3004,28 @@ static void apply_look(void)
             g_string_append_printf(css, "#%s { font-size: %dpt; }\n", names[i], look_size(i));
         g_free(fg), g_free(bg), g_free(size);
     }
+    /*
+     * The row the command box sits on. Without this it takes the window's own
+     * background, which on a light theme is a pale strip above the black screen.
+     * The entry inside it paints itself, so it is named too.
+     */
+    char *cfg = look_string("cmd", "fg"), *cbg = look_string("cmd", "bg");
+    char *csize = look_string("cmd", "size");
+    if (cfg || cbg || csize) {
+        static const char *const parts[] = { "#cmd-row", "#cmd-row entry, #cmd-row text" };
+        for (int i = 0; i < 2; i++) {
+            g_string_append_printf(css, "%s {", parts[i]);
+            if (cfg)
+                g_string_append_printf(css, " color: %s;", cfg);
+            if (cbg)
+                g_string_append_printf(css, " background-color: %s; background-image: none;", cbg);
+            if (csize && !i)
+                g_string_append_printf(css, " font-size: %dpt;", look_size(2));
+            g_string_append(css, " }\n");
+        }
+    }
+    g_free(cfg), g_free(cbg), g_free(csize);
+
     char *fg = look_string("term", "fg"), *bg = look_string("term", "bg");
     GdkRGBA f, b;
     if (!fg || !gdk_rgba_parse(&f, fg))
@@ -2912,15 +3069,17 @@ static void fill_look(void)
 {
     GtkWidget *win = app.look_window;
     app.filling_look = TRUE;
-    for (int i = 0; i < 3; i++) {
-        GtkWidget *view = i == 0 ? GTK_WIDGET(app.pc_view) : i == 1 ? GTK_WIDGET(app.cpm_view) : NULL;
+    for (int i = 0; i < 4; i++) {
+        GtkWidget *view = i == 0 ? GTK_WIDGET(app.pc_view)
+                        : i == 1 ? GTK_WIDGET(app.cpm_view)
+                        : i == 2 ? app.cmd : NULL;
         for (int j = 0; j < 2; j++) {
             const char *what = j ? "bg" : "fg";
             char *key = g_strdup_printf("%s-%s", areas[i].key, what);
             char *v = look_string(areas[i].key, what);
             GdkRGBA c;
             if (v && gdk_rgba_parse(&c, v)) {
-            } else if (i == 2) {
+            } else if (i == 3) {
                 gdk_rgba_parse(&c, j ? TERM_BG : TERM_FG);
             } else {
                 /* The theme's colours. The background is a guess from the text colour. */
@@ -2987,7 +3146,7 @@ static void show_look(void)
         gtk_widget_add_css_class(l, "heading");
         gtk_grid_attach(GTK_GRID(grid), l, c + 1, 0, 1, 1);
     }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         GtkWidget *l = gtk_label_new(areas[i].title);
         gtk_label_set_xalign(GTK_LABEL(l), 0);
         gtk_grid_attach(GTK_GRID(grid), l, 0, i + 1, 1, 1);
@@ -3008,12 +3167,21 @@ static void show_look(void)
     GtkWidget *fit = gtk_check_button_new_with_label("Fit the terminal text to the pane");
     set_tip(fit, "Uses the largest text that shows all 80 columns. Untick "
                                      "it to use the terminal text size above.");
-    gtk_grid_attach(GTK_GRID(grid), look_widget(fit, "term-fit", "toggled"), 1, 4, 3, 1);
+    gtk_grid_attach(GTK_GRID(grid), look_widget(fit, "term-fit", "toggled"), 1, 5, 3, 1);
     GtkWidget *tips = gtk_check_button_new_with_label("Show tooltips");
     gtk_check_button_set_active(GTK_CHECK_BUTTON(tips), tips_on);
     set_tip(tips, "The notes that come up when the mouse rests on a button");
     g_signal_connect(tips, "toggled", G_CALLBACK(tips_toggled), NULL);
-    gtk_grid_attach(GTK_GRID(grid), tips, 1, 5, 3, 1);
+    gtk_grid_attach(GTK_GRID(grid), tips, 1, 6, 3, 1);
+    GtkWidget *keep = gtk_check_button_new_with_label("Keep a log of the terminal");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(keep), log_wanted());
+    char *where = log_path(), *tip = g_strdup_printf(
+        "Writes everything the machine sends to %s, as it arrives. One old log is kept.", where);
+    set_tip(keep, tip);
+    g_free(tip);
+    g_free(where);
+    g_signal_connect(keep, "toggled", G_CALLBACK(log_toggled), NULL);
+    gtk_grid_attach(GTK_GRID(grid), keep, 1, 7, 3, 1);
 
     GtkWidget *buttons = hbox(), *gap = hbox();
     gtk_widget_set_hexpand(gap, TRUE);
@@ -3092,6 +3260,7 @@ static gboolean close_window(void)
     g_clear_object(&app.watch);
     g_clear_pointer(&app.boot_list, g_ptr_array_unref);
     g_clear_pointer(&app.past, g_ptr_array_unref);
+    log_close();
     g_clear_pointer(&app.where_app, g_free);
     return FALSE;
 }
@@ -3108,6 +3277,7 @@ static void build_window(GtkApplication *gtk)
 
     load_boot_list();
     load_past();
+    log_open();
 
     app.look_css = gtk_css_provider_new();
     gtk_style_context_add_provider_for_display(gdk_display_get_default(),
@@ -3177,7 +3347,7 @@ static void startup(GtkApplication *gtk)
 {
     static const struct { const char *name; GCallback run; } actions[] = {
         { "connect", G_CALLBACK(menu_connect) }, { "disconnect", G_CALLBACK(menu_disconnect) },
-        { "browse", G_CALLBACK(browse) },        { "quit", G_CALLBACK(menu_quit) },
+        { "browse", G_CALLBACK(browse) },     { "savetext", G_CALLBACK(save_text) },        { "quit", G_CALLBACK(menu_quit) },
         { "look", G_CALLBACK(show_look) },       { "about", G_CALLBACK(about) },
         { "copy", G_CALLBACK(copy_clicked) },    { "delete", G_CALLBACK(delete_clicked) },
         { "rename", G_CALLBACK(rename_clicked) }, { "view", G_CALLBACK(view_clicked) },
@@ -3196,6 +3366,7 @@ static void startup(GtkApplication *gtk)
     g_menu_append(port, "Connect", "app.connect");
     g_menu_append(port, "Disconnect", "app.disconnect");
     g_menu_append(port, "Choose PC folder...", "app.browse");
+    g_menu_append(port, "Save terminal text...", "app.savetext");
     g_menu_append(end, "Quit", "app.quit");
     g_menu_append_section(file, NULL, G_MENU_MODEL(port));
     g_menu_append_section(file, NULL, G_MENU_MODEL(end));

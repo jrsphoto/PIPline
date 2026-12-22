@@ -122,8 +122,17 @@ You can see each CP/M command in the terminal as PIPLine types it.
     the console to another port and the screen goes dead, `W` writes the
     settings kept in the clock chip, and `X` writes the ROM. You can still type
     any of them in the terminal.
+* **File > Save terminal text...** writes everything the terminal still holds,
+  scrollback included, to a text file.
+* **Keep a log of the terminal** in **Config** writes everything the machine
+  sends to `~/.local/state/rcbus/pipline.log` as it arrives, with a line for
+  each session. One old log is kept when it passes 4 MB. Useful for a fault
+  that happened an hour ago.
 * **Config > Colours and text size** sets the text colour, background and text
-  size of each file list and of the terminal. With **Fit the terminal text to
+  size of each file list, of the row the command box sits on, and of the
+  terminal. The command box row follows the desktop theme until you set it, so
+  on a light theme it is a pale strip above the black screen. Give it the same
+  colours as the terminal to make the whole pane one piece. With **Fit the terminal text to
   the pane** ticked, the terminal uses the largest text that shows the whole
   screen. Untick it to choose a size. The terminal then fills the pane, like any
   terminal, with as many columns and lines as fit. The size it has now is shown

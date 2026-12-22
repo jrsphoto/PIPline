@@ -8,6 +8,7 @@
  * gives the worker keys and jobs. The worker gives everything back with post().
  */
 #include "link.h"
+#include "web.h"
 
 #include <errno.h>
 #include <glib/gstdio.h>
@@ -103,6 +104,8 @@ static struct {
     char **port_names;
     GPtrArray *drive_list;
     char *folder;
+    char *url;                          /* a web page is showing on the left, not a folder */
+    char *temp;                         /* where fetched copies go for this session */
     char *drive_letter;
     GKeyFile *settings;
     Worker *worker;
@@ -350,6 +353,7 @@ static GtkWidget *hbox(void) { return gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6)
 static GtkWidget *vbox(void) { return gtk_box_new(GTK_ORIENTATION_VERTICAL, 6); }
 static void add(GtkWidget *box, GtkWidget *child) { gtk_box_append(GTK_BOX(box), child); }
 static GtkWidget *button(const char *label, const char *tip, GCallback clicked);
+static void set_url(const char *url);
 
 /* --- messages to the user ------------------------------------------------ */
 
@@ -464,8 +468,9 @@ static void update_buttons(void)
     gtk_widget_set_sensitive(app.takeover, ready);
     gtk_widget_set_sensitive(app.refresh, ready);
     gtk_widget_set_sensitive(GTK_WIDGET(app.drives), ready);
+    gboolean web = app.url != NULL;
     gtk_widget_set_sensitive(app.send, ready && d && !drive_is_rom(d) && any_chosen(app.pc_pick));
-    gtk_widget_set_sensitive(app.get, ready && d && any_chosen(app.cpm_pick));
+    gtk_widget_set_sensitive(app.get, ready && d && !web && any_chosen(app.cpm_pick));
     Row *one = picked_one(app.pc_pick);
     gtk_widget_set_sensitive(app.type_in, ready && one && !one->folder);
     gtk_widget_set_visible(app.bar, app.busy);
@@ -499,6 +504,11 @@ static void update_buttons(void)
         char *text = d ? g_strdup_printf("Selected on %c:", d->letter) : g_strdup("Selected on CP/M");
         gtk_label_set_text(GTK_LABEL(app.side_label), text);
         g_free(text);
+    } else if (web) {
+        /* A page can be read, not changed. View fetches a copy first. */
+        can_del = can_ren = FALSE;
+        can_view = files->len == 1 && n_pc == 1 && !((Row *)files->pdata[0])->folder;
+        gtk_label_set_text(GTK_LABEL(app.side_label), "Selected on the page");
     } else {
         can_del = files->len > 0;
         can_ren = n_pc == 1;
@@ -512,10 +522,10 @@ static void update_buttons(void)
         : "PC files go to the Trash. CP/M files are erased for good. Key: Delete");
     gtk_widget_set_sensitive(app.ren, can_ren);
     gtk_widget_set_sensitive(app.view, can_view);
-    gtk_widget_set_sensitive(app.mkdir, !app.cpm_side);
+    gtk_widget_set_sensitive(app.mkdir, !app.cpm_side && !web);
     GActionMap *m = G_ACTION_MAP(g_application_get_default());
     static const char *const names[] = { "delete", "rename", "view", "newfolder", "copy" };
-    gboolean on[] = { can_del, can_ren, can_view, !app.cpm_side,
+    gboolean on[] = { can_del, can_ren, can_view, !app.cpm_side && !web,
                       app.cpm_side ? gtk_widget_get_sensitive(app.get)
                                    : gtk_widget_get_sensitive(app.send) };
     for (int i = 0; i < 5; i++)
@@ -596,6 +606,7 @@ static void set_folder(const char *path)
         app.folder = g_strdup(g_get_home_dir());
     }
     g_free(full);
+    g_clear_pointer(&app.url, g_free);
     gtk_editable_set_text(GTK_EDITABLE(app.path), app.folder);
     g_clear_object(&app.watch);
     GFile *f = g_file_new_for_path(app.folder);
@@ -607,15 +618,26 @@ static void set_folder(const char *path)
     load_folder();
 }
 
+/* An http or https address lists a web page. Anything else is a folder here. */
 static void path_entered(void)
 {
-    char *text = g_strdup(gtk_editable_get_text(GTK_EDITABLE(app.path)));
-    set_folder(text);
+    char *text = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(app.path))));
+    if (web_is_url(text))
+        set_url(text);
+    else
+        set_folder(text);
     g_free(text);
 }
 
 static void go_up(void)
 {
+    if (app.url) {
+        char *up = web_parent(app.url);
+        if (up)
+            set_url(up);
+        g_free(up);
+        return;
+    }
     char *up = g_path_get_dirname(app.folder);
     set_folder(up);
     g_free(up);
@@ -648,7 +670,7 @@ static void pc_opened(GtkColumnView *view, guint position, gpointer user)
     (void)view, (void)user;
     Row *r = g_list_model_get_item(G_LIST_MODEL(app.pc_pick), position);
     if (r && r->folder)
-        set_folder(r->path);
+        app.url ? set_url(r->path) : set_folder(r->path);
     g_clear_object(&r);
 }
 
@@ -965,9 +987,9 @@ static Job *copy_job(void (*run)(Job *, Link *))
     return j;
 }
 
-static void copy_to_cpm(void)
+/* Takes the rows. They must point at files on this PC, not at a web page. */
+static void copy_rows_to_cpm(GPtrArray *rows)
 {
-    GPtrArray *rows = chosen(app.pc_pick);
     Job *j = copy_job(run_send);
     GHashTable *taken = g_hash_table_new(g_str_hash, g_str_equal);
     GHashTable *new_names = g_hash_table_new(NULL, NULL), *clashes = g_hash_table_new(NULL, NULL);
@@ -1030,6 +1052,17 @@ static void copy_to_cpm(void)
         start_copy(j);
     else
         job_free(j);
+}
+
+static void web_then_copy(GPtrArray *local);
+static void fetch_chosen(void (*then)(GPtrArray *local));
+
+static void copy_to_cpm(void)
+{
+    if (app.url)
+        fetch_chosen(web_then_copy);
+    else
+        copy_rows_to_cpm(chosen(app.pc_pick));
 }
 
 static void copy_to_pc(void)
@@ -1301,11 +1334,9 @@ static void pc_new_folder(void)
     g_free(name);
 }
 
-static void pc_view(void)
+static void view_local(Row *r)
 {
-    GPtrArray *rows = chosen(app.pc_pick);
-    if (rows->len == 1) {
-        Row *r = rows->pdata[0];
+    {
         GError *e = NULL;
         GMappedFile *m = g_mapped_file_new(r->path, FALSE, &e);
         if (m) {
@@ -1318,7 +1349,19 @@ static void pc_view(void)
             g_error_free(e);
         }
     }
-    g_ptr_array_unref(rows);
+}
+
+static void web_then_view(GPtrArray *local);
+
+static void pc_view(void)
+{
+    if (app.url) {
+        fetch_chosen(web_then_view);
+        return;
+    }
+    Row *r = picked_one(app.pc_pick);
+    if (r)
+        view_local(r);
 }
 
 /* --- on CP/M --- */
@@ -1567,6 +1610,7 @@ static void add_right_click(GtkColumnView *view, gboolean cpm)
 
 static void cancel_clicked(void)
 {
+    web_cancel();
     if (app.worker) {
         say("Cancelling");
         worker_cancel(app.worker);
@@ -2127,11 +2171,8 @@ static void done_type(Job *j)
  * No file is copied: the lines go in as if they were typed, which is how Forth
  * and the BASICs in the ROM take a program when there is no disk to load from.
  */
-static void type_file(void)
+static void type_local(Row *r)
 {
-    Row *r = picked_one(app.pc_pick);
-    if (!r || r->folder || !app.connected || app.busy)
-        return;
     char *body = NULL;
     gsize n = 0;
     GError *e = NULL;
@@ -2159,6 +2200,237 @@ static void type_file(void)
     g_free(text);
     g_free(where);
     g_free(body);
+}
+
+static void web_then_type(GPtrArray *local);
+
+static void type_file(void)
+{
+    if (!app.connected || app.busy)
+        return;
+    if (app.url) {
+        fetch_chosen(web_then_type);
+        return;
+    }
+    Row *r = picked_one(app.pc_pick);
+    if (r && !r->folder)
+        type_local(r);
+}
+
+/* --- a web page in the left panel ---------------------------------------- */
+
+/*
+ * Typing an http or https address in the left path box lists that page instead
+ * of a folder. It is meant for the plain index pages software mirrors put up.
+ *
+ * Nothing on a page can be changed, so Delete, Rename and New folder switch
+ * off, and so does Copy to PC, because no folder on this PC is showing to copy
+ * into. Copy to CP/M, View and Type the file in all work: each one first
+ * fetches what is needed into a temporary folder and then does the usual thing
+ * with it.
+ */
+
+/* One temporary folder for the whole session, emptied when the window closes. */
+static const char *temp_folder(void)
+{
+    if (!app.temp) {
+        GError *e = NULL;
+        app.temp = g_dir_make_tmp("pipline-XXXXXX", &e);
+        if (!app.temp) {
+            complain(e->message);
+            g_clear_error(&e);
+        }
+    }
+    return app.temp;
+}
+
+static void temp_clear(void)
+{
+    if (!app.temp)
+        return;
+    GDir *d = g_dir_open(app.temp, 0, NULL);
+    for (const char *name; d && (name = g_dir_read_name(d));) {
+        char *path = g_build_filename(app.temp, name, NULL);
+        g_unlink(path);
+        g_free(path);
+    }
+    if (d)
+        g_dir_close(d);
+    g_rmdir(app.temp);
+    g_clear_pointer(&app.temp, g_free);
+}
+
+static void web_busy(gboolean on, const char *message)
+{
+    app.busy = on;
+    if (message)
+        say(message);
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app.bar), 0);
+    update_buttons();
+}
+
+/* --- showing a page ------------------------------------------------------ */
+
+static void web_listed(GPtrArray *items, GBytes *data, GError *e, gpointer user)
+{
+    (void)data, (void)user;
+    if (e) {
+        web_busy(FALSE, "Could not read the page.");
+        if (!g_error_matches(e, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            complain(e->message);
+        return;
+    }
+    g_list_store_remove_all(app.pc_files);
+    for (guint i = 0; i < items->len; i++) {
+        WebItem *w = items->pdata[i];
+        Row *r = g_object_new(ROW_TYPE, NULL);
+        r->name = g_strdup(w->name);
+        r->path = g_strdup(w->url);     /* the address, where a local row holds a path */
+        r->folder = w->folder;
+        r->read_only = TRUE;
+        /* A page does not say how big a file is, and asking would be a visit each. */
+        r->size = -1;
+        g_list_store_append(app.pc_files, r);
+        g_object_unref(r);
+    }
+    char *text = g_strdup_printf("%u thing%s on the page", items->len,
+                                 items->len == 1 ? "" : "s");
+    web_busy(FALSE, text);
+    g_free(text);
+}
+
+static void set_url(const char *url)
+{
+    g_free(app.url);
+    app.url = g_strdup(url);
+    g_clear_object(&app.watch);          /* nothing local to watch while a page is showing */
+    gtk_editable_set_text(GTK_EDITABLE(app.path), app.url);
+    gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(app.pc_pick));
+    g_list_store_remove_all(app.pc_files);
+    char *text = g_strdup_printf("Reading %s", app.url);
+    web_busy(TRUE, text);
+    g_free(text);
+    web_list(app.url, web_listed, NULL);
+}
+
+/* --- fetching before doing something with it ----------------------------- */
+
+typedef struct {
+    GPtrArray *rows;                    /* what to fetch, addresses in path */
+    GPtrArray *local;                   /* the copies that came down */
+    guint at;
+    void (*then)(GPtrArray *local);     /* takes the copies */
+} Fetch;
+
+static void fetch_free(Fetch *f)
+{
+    g_clear_pointer(&f->rows, g_ptr_array_unref);
+    g_clear_pointer(&f->local, g_ptr_array_unref);
+    g_free(f);
+}
+
+static void fetch_progress(gsize done, gsize total, gpointer user)
+{
+    Fetch *f = user;
+    Row *src = f->rows->pdata[f->at];
+    char *size = g_format_size(done);
+    char *text = total ? g_strdup_printf("Getting %s  (%u of %u)", src->name, f->at + 1,
+                                         f->rows->len)
+                       : g_strdup_printf("Getting %s  %s", src->name, size);
+    say(text);
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app.bar),
+                                  total ? MIN(1.0, (double)done / total) : 0);
+    g_free(text);
+    g_free(size);
+}
+
+static void fetch_next(Fetch *f);
+
+static void fetched_one(GPtrArray *items, GBytes *data, GError *e, gpointer user)
+{
+    (void)items, (void)data;
+    Fetch *f = user;
+    if (e) {
+        web_busy(FALSE, "Stopped.");
+        if (!g_error_matches(e, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            complain(e->message);
+        fetch_free(f);
+        return;
+    }
+    Row *src = f->rows->pdata[f->at];
+    Row *r = g_object_new(ROW_TYPE, NULL);
+    r->name = g_strdup(src->name);
+    r->path = g_build_filename(temp_folder(), src->name, NULL);
+    g_ptr_array_add(f->local, r);
+    f->at++;
+    fetch_next(f);
+}
+
+static void fetch_next(Fetch *f)
+{
+    if (f->at >= f->rows->len) {
+        void (*then)(GPtrArray *) = f->then;
+        GPtrArray *local = g_steal_pointer(&f->local);
+        fetch_free(f);
+        web_busy(FALSE, NULL);
+        then(local);
+        return;
+    }
+    Row *src = f->rows->pdata[f->at];
+    char *path = g_build_filename(temp_folder(), src->name, NULL);
+    GFile *file = g_file_new_for_path(path);
+    GError *e = NULL;
+    GFileOutputStream *out = g_file_replace(file, NULL, FALSE, G_FILE_CREATE_NONE, NULL, &e);
+    g_object_unref(file);
+    g_free(path);
+    if (!out) {
+        web_busy(FALSE, "Could not save it.");
+        complain(e->message);
+        g_clear_error(&e);
+        fetch_free(f);
+        return;
+    }
+    fetch_progress(0, 0, f);
+    web_fetch_to(src->path, G_OUTPUT_STREAM(out), 0, fetch_progress, fetched_one, f);
+    g_object_unref(out);
+}
+
+/* Fetch what is chosen on the page, then hand the copies to then. */
+static void fetch_chosen(void (*then)(GPtrArray *local))
+{
+    GPtrArray *rows = chosen(app.pc_pick);
+    for (guint i = rows->len; i-- > 0;)
+        if (((Row *)rows->pdata[i])->folder)
+            g_ptr_array_remove_index(rows, i);
+    if (!rows->len || !temp_folder()) {
+        g_ptr_array_unref(rows);
+        return;
+    }
+    Fetch *f = g_new0(Fetch, 1);
+    f->rows = rows;
+    f->local = g_ptr_array_new_with_free_func(g_object_unref);
+    f->then = then;
+    web_busy(TRUE, NULL);
+    fetch_next(f);
+}
+
+static void web_then_copy(GPtrArray *local)
+{
+    copy_rows_to_cpm(local);            /* takes them */
+}
+
+static void web_then_view(GPtrArray *local)
+{
+    if (local->len == 1)
+        view_local(local->pdata[0]);
+    g_ptr_array_unref(local);
+}
+
+static void web_then_type(GPtrArray *local)
+{
+    if (local->len == 1)
+        type_local(local->pdata[0]);
+    g_ptr_array_unref(local);
 }
 
 /* --- keeping the terminal text ------------------------------------------ */
@@ -3316,6 +3588,8 @@ static gboolean close_window(void)
         return TRUE;
     }
     save_settings();
+    web_stop();
+    temp_clear();
     disconnect_port("Not connected");
     g_clear_handle_id(&app.reload_timer, g_source_remove);
     g_clear_handle_id(&app.fit_timer, g_source_remove);
@@ -3323,6 +3597,7 @@ static gboolean close_window(void)
     g_clear_object(&app.watch);
     g_clear_pointer(&app.boot_list, g_ptr_array_unref);
     g_clear_pointer(&app.past, g_ptr_array_unref);
+    g_clear_pointer(&app.url, g_free);
     log_close();
     g_clear_pointer(&app.where_app, g_free);
     return FALSE;

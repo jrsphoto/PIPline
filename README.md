@@ -10,20 +10,22 @@ is in a terminal below.
 Nothing has to be installed on the CP/M machine. PIPLine uses the tools that are
 already on the RomWBW ROM disk.
 
-It is written in C, with GTK 4 for the window and VTE for the terminal.
+It is written in C, with GTK 4 for the window, VTE for the terminal and libsoup
+for reading a web page.
 
 ## What you need
 
-* Linux with GTK 4.14 or newer, VTE for GTK 4, and a C compiler
+* Linux with GTK 4.14 or newer, VTE for GTK 4, libsoup 3, and a C compiler
 * A RomWBW machine with its console on a serial port, at 115200 baud
 
 On Arch:
 
-    sudo pacman -S --needed base-devel gtk4 vte4
+    sudo pacman -S --needed base-devel gtk4 vte4 libsoup3
 
 On Debian or Ubuntu:
 
-    sudo apt install build-essential libgtk-4-dev libvte-2.91-gtk4-dev
+    sudo apt install build-essential libgtk-4-dev libvte-2.91-gtk4-dev \
+        libsoup-3.0-dev
 
 ## Build it and start it
 
@@ -67,6 +69,24 @@ You can see each CP/M command in the terminal as PIPLine types it.
 * Names that do not fit CP/M are shortened. It shows you the new names first.
 * **Convert text files** changes the line ends in plain text, both ways. It
   does not change programs. Turn it off to get an exact copy.
+* The box above the left list takes a web address as well as a folder. Put in
+  something like `https://dxforth.mirrors.minimaltype.com/` and the page is
+  listed as if it were a folder, so software can go straight from a mirror to
+  the machine without being saved on the PC first.
+  * It reads the plain index pages that mirrors put up, where every file is an
+    ordinary link. A page that builds its list as you look at it has no links
+    to find, and it will say so.
+  * Only links that lead further into the same folder are shown. That leaves
+    out the parent link, the column sorting links an index adds, and anything
+    pointing at another site.
+  * **Copy to CP/M**, **View** and **Type the file in** all work. Each one
+    fetches what it needs into a temporary folder first, and that folder is
+    emptied when you close the window.
+  * **Delete**, **Rename** and **New folder** are off, because nothing on a
+    page can be changed, and so is **Copy to PC**, because no folder on this PC
+    is showing to copy into. Put a folder back in the box to get them again.
+  * A page does not say how big its files are, so the Size column is empty
+    until something is fetched.
 * **Type the file in** sends a text file to Forth or a BASIC the way you would
   type it, one line at a time. Nothing is copied and no drive is used, so it
   works with the Forth and the BASICs in the ROM, where there is no disk to
@@ -172,7 +192,8 @@ find out what can be started. All of those are RomWBW's own tools.
 |---|---|
 | `main.c` | The window |
 | `link.c` | CP/M commands and XMODEM |
-| `tests/` | Checks that need no machine: `make check` |
+| `web.c` | Reading a web page listing, and fetching a file |
+| `tests/` | Checks that need no machine and no network: `make check` |
 
 ## Credits
 

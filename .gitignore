@@ -2,5 +2,6 @@
 /resources.c
 *.o
 /tests/test_link
+/tests/test_web
 .nfs*
 /PIPLine_icon.jpg

@@ -46,49 +46,6 @@ static void row_init(Row *r) { (void)r; }
 
 typedef enum { COL_NAME, COL_SIZE, COL_BYTES, COL_DATE, COL_NOTES } Column;
 
-/* --- the worker ---------------------------------------------------------- */
-
-typedef struct {
-    char *path, *name;          /* on the PC, and on CP/M */
-    gboolean replace;
-    int records;                /* size to expect on CP/M after the copy */
-} Item;
-
-typedef struct Job Job;
-typedef struct Worker Worker;
-struct Job {
-    void (*run)(Job *j, Link *l);       /* in the worker */
-    void (*done)(Job *j);               /* in the window */
-    GError *error;
-    GBytes *data;                       /* a file to view */
-    char *to;                           /* a new name */
-    Drive *drive;
-    char want;                          /* drive letter to show */
-    gboolean quiet, convert, cancelled, came_back;
-    char *folder;
-    GPtrArray *drives, *files, *items;
-    int good;
-    GString *bad;
-    Worker *worker;                     /* these two are for on_progress */
-    char *label;
-    char *line;                         /* one line to type at the machine */
-    BootItem *boot;                     /* what to start */
-    GPtrArray *found;                   /* what the loader says it can start */
-};
-
-struct Worker {
-    int number;                 /* tells an old worker's messages from a new one's */
-    char *port;
-    GThread *thread;
-    GAsyncQueue *keys, *jobs;
-    gint quit;                  /* atomic */
-    GMutex lock;                /* for link, which the window uses only to cancel */
-    Link *link;
-    Where said;                 /* what the window was last told, so it is not told twice */
-    char *said_app;
-    gint64 looked;
-};
-
 /* --- one of the two file panels ------------------------------------------ */
 
 /*
@@ -117,10 +74,54 @@ typedef struct {
     GtkDropDown *drives;                /* the CP/M row */
     GtkWidget *refresh;
     GtkDropDown *kind_pick;             /* what this panel is showing */
-    GtkColumnViewColumn *c_size, *c_date, *c_notes;
+    GtkColumnViewColumn *c_size, *c_bytes, *c_date, *c_notes;
     GFileMonitor *watch;
     gboolean filling;                   /* the drive list is being rebuilt, ignore changes */
 } Side;
+
+/* --- the worker ---------------------------------------------------------- */
+
+typedef struct {
+    char *path, *name;          /* on the PC, and on CP/M */
+    gboolean replace;
+    int records;                /* size to expect on CP/M after the copy */
+} Item;
+
+typedef struct Job Job;
+typedef struct Worker Worker;
+struct Job {
+    void (*run)(Job *j, Link *l);       /* in the worker */
+    void (*done)(Job *j);               /* in the window */
+    GError *error;
+    GBytes *data;                       /* a file to view */
+    char *to;                           /* a new name */
+    Drive *drive;
+    char want;                          /* drive letter to show */
+    Side *side;                         /* the panel it is for */
+    gboolean quiet, convert, cancelled, came_back;
+    char *folder;
+    GPtrArray *drives, *files, *items;
+    int good;
+    GString *bad;
+    Worker *worker;                     /* these two are for on_progress */
+    char *label;
+    char *line;                         /* one line to type at the machine */
+    BootItem *boot;                     /* what to start */
+    GPtrArray *found;                   /* what the loader says it can start */
+};
+
+struct Worker {
+    int number;                 /* tells an old worker's messages from a new one's */
+    char *port;
+    GThread *thread;
+    GAsyncQueue *keys, *jobs;
+    gint quit;                  /* atomic */
+    GMutex lock;                /* for link, which the window uses only to cancel */
+    Link *link;
+    Where said;                 /* what the window was last told, so it is not told twice */
+    char *said_app;
+    gint64 looked;
+};
 
 /* Everything the window has. */
 static struct {
@@ -379,7 +380,7 @@ static GtkWidget *hbox(void) { return gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6)
 static GtkWidget *vbox(void) { return gtk_box_new(GTK_ORIENTATION_VERTICAL, 6); }
 static void add(GtkWidget *box, GtkWidget *child) { gtk_box_append(GTK_BOX(box), child); }
 static GtkWidget *button(const char *label, const char *tip, GCallback clicked);
-static void set_url(const char *url);
+static void set_url(Side *s, const char *url);
 static void open_in_editor(Row *r);
 
 /* --- messages to the user ------------------------------------------------ */
@@ -388,6 +389,27 @@ static void say(const char *text) { gtk_label_set_text(GTK_LABEL(app.status), te
 
 /* The panel used last. The middle buttons act on it. */
 static Side *here(void) { return &app.side[app.active]; }
+
+/*
+ * Show the header row and the columns that suit what this panel holds. A drive
+ * has notes and an exact byte count; a folder has a date and a rounded size; a
+ * web page has neither, because the page does not say.
+ */
+static void place_shown(Side *s)
+{
+    if (!s->bars)
+        return;                         /* the panel is still being built */
+    gboolean cpm = s->kind == PLACE_CPM;
+    gtk_stack_set_visible_child_name(GTK_STACK(s->bars), cpm ? "drive" : "files");
+    gtk_column_view_column_set_visible(s->c_size, s->kind == PLACE_PC);
+    gtk_column_view_column_set_visible(s->c_bytes, cpm);
+    gtk_column_view_column_set_visible(s->c_date, s->kind == PLACE_PC);
+    gtk_column_view_column_set_visible(s->c_notes, cpm);
+    /* Setting this fires its own signal, which would send us round again. */
+    s->filling = TRUE;
+    gtk_drop_down_set_selected(s->kind_pick, s->kind);
+    s->filling = FALSE;
+}
 
 static void complain(const char *text)
 {
@@ -438,11 +460,24 @@ static int ask(const char *title, const char *text, GPtrArray *names, const char
 
 /* --- what is chosen, and which buttons work ------------------------------ */
 
-static Drive *chosen_drive(void)
+/* The panel showing the machine, or NULL when neither is. */
+static Side *cpm_panel(void)
 {
-    guint i = gtk_drop_down_get_selected(app.side[1].drives);
-    return app.side[1].drive_list && i < app.side[1].drive_list->len ? app.side[1].drive_list->pdata[i] : NULL;
+    for (int i = 0; i < 2; i++)
+        if (app.side[i].kind == PLACE_CPM)
+            return &app.side[i];
+    return NULL;
 }
+
+static Drive *side_drive(Side *s)
+{
+    if (!s || s->kind != PLACE_CPM)
+        return NULL;
+    guint i = gtk_drop_down_get_selected(s->drives);
+    return s->drive_list && i < s->drive_list->len ? s->drive_list->pdata[i] : NULL;
+}
+
+static Drive *chosen_drive(void) { return side_drive(cpm_panel()); }
 
 /* The chosen rows, without folders. Free with g_ptr_array_unref. */
 static GPtrArray *chosen(GtkMultiSelection *pick)
@@ -572,14 +607,14 @@ static void update_buttons(void)
 
 /* --- the PC folder ------------------------------------------------------- */
 
-static void load_folder(void)
+static void load_folder(Side *s)
 {
-    GDir *dir = g_dir_open(app.side[0].folder, 0, NULL);
+    GDir *dir = g_dir_open(s->folder, 0, NULL);
     GPtrArray *rows = g_ptr_array_new_with_free_func(g_object_unref);
     for (const char *name; dir && (name = g_dir_read_name(dir));) {
         if (*name == '.')
             continue;
-        char *path = g_build_filename(app.side[0].folder, name, NULL);
+        char *path = g_build_filename(s->folder, name, NULL);
         struct stat st;
         if (stat(path, &st) == 0 && (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode))) {
             Row *r = g_object_new(ROW_TYPE, NULL);
@@ -597,16 +632,16 @@ static void load_folder(void)
 
     /* Keep what was chosen, when a folder is only read again. */
     GHashTable *keep = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    GPtrArray *old = chosen(app.side[0].pick);
+    GPtrArray *old = chosen(s->pick);
     for (guint i = 0; i < old->len; i++)
         g_hash_table_add(keep, g_strdup(((Row *)old->pdata[i])->path));
     g_ptr_array_unref(old);
-    g_list_store_splice(app.side[0].files, 0, g_list_model_get_n_items(G_LIST_MODEL(app.side[0].files)),
+    g_list_store_splice(s->files, 0, g_list_model_get_n_items(G_LIST_MODEL(s->files)),
                         rows->pdata, rows->len);
     for (guint i = 0; g_hash_table_size(keep) && i < rows->len; i++) {
-        Row *r = g_list_model_get_item(G_LIST_MODEL(app.side[0].pick), i);
+        Row *r = g_list_model_get_item(G_LIST_MODEL(s->pick), i);
         if (g_hash_table_contains(keep, r->path))
-            gtk_selection_model_select_item(GTK_SELECTION_MODEL(app.side[0].pick), i, FALSE);
+            gtk_selection_model_select_item(GTK_SELECTION_MODEL(s->pick), i, FALSE);
         g_object_unref(r);
     }
     g_hash_table_unref(keep);
@@ -616,97 +651,111 @@ static void load_folder(void)
 
 static gboolean reload_now(gpointer user)
 {
-    (void)user;
     app.reload_timer = 0;
-    load_folder();
+    load_folder(user);
     return G_SOURCE_REMOVE;
 }
 
-static void folder_changed(void)
+/* Read it again shortly, so a burst of changes becomes one reload. */
+static void reload_soon(Side *s)
 {
     if (!app.reload_timer)
-        app.reload_timer = g_timeout_add(300, reload_now, NULL);
+        app.reload_timer = g_timeout_add(300, reload_now, s);
 }
 
-static void set_folder(const char *path)
+static void folder_changed(GFileMonitor *m, GFile *a, GFile *b, GFileMonitorEvent e, gpointer user)
+{
+    (void)m, (void)a, (void)b, (void)e;
+    reload_soon(user);
+}
+
+static void set_folder(Side *s, const char *path)
 {
     char *full = *path == '~' && (!path[1] || path[1] == '/')
                      ? g_build_filename(g_get_home_dir(), path + 1, NULL)
-                     : g_canonicalize_filename(path, app.side[0].folder ? app.side[0].folder : "/");
+                     : g_canonicalize_filename(path, s->folder ? s->folder : "/");
     if (g_file_test(full, G_FILE_TEST_IS_DIR)) {
-        g_free(app.side[0].folder);
-        app.side[0].folder = g_steal_pointer(&full);
-    } else if (!app.side[0].folder) {
-        app.side[0].folder = g_strdup(g_get_home_dir());
+        g_free(s->folder);
+        s->folder = g_steal_pointer(&full);
+    } else if (!s->folder) {
+        s->folder = g_strdup(g_get_home_dir());
     }
     g_free(full);
-    g_clear_pointer(&app.side[0].url, g_free);
-    app.side[0].kind = PLACE_PC;
-    gtk_editable_set_text(GTK_EDITABLE(app.side[0].path), app.side[0].folder);
-    g_clear_object(&app.side[0].watch);
-    GFile *f = g_file_new_for_path(app.side[0].folder);
-    app.side[0].watch = g_file_monitor_directory(f, G_FILE_MONITOR_NONE, NULL, NULL);
+    g_clear_pointer(&s->url, g_free);
+    s->kind = PLACE_PC;
+    place_shown(s);
+    gtk_editable_set_text(GTK_EDITABLE(s->path), s->folder);
+    g_clear_object(&s->watch);
+    GFile *f = g_file_new_for_path(s->folder);
+    s->watch = g_file_monitor_directory(f, G_FILE_MONITOR_NONE, NULL, NULL);
     g_object_unref(f);
-    if (app.side[0].watch)
-        g_signal_connect(app.side[0].watch, "changed", G_CALLBACK(folder_changed), NULL);
-    gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(app.side[0].pick));
-    load_folder();
+    if (s->watch)
+        g_signal_connect(s->watch, "changed", G_CALLBACK(folder_changed), s);
+    gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(s->pick));
+    load_folder(s);
 }
 
 /* An http or https address lists a web page. Anything else is a folder here. */
-static void path_entered(void)
+static void path_entered(GtkEntry *e, gpointer user)
 {
-    char *text = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(app.side[0].path))));
+    Side *s = user;
+    (void)e;
+    char *text = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(s->path))));
     if (web_is_url(text))
-        set_url(text);
+        set_url(s, text);
     else
-        set_folder(text);
+        set_folder(s, text);
     g_free(text);
 }
 
-static void go_up(void)
+static void go_up(GtkButton *b, gpointer user)
 {
-    if (app.side[0].url) {
-        char *up = web_parent(app.side[0].url);
+    Side *s = user;
+    (void)b;
+    if (s->kind == PLACE_WEB) {
+        char *up = web_parent(s->url);
         if (up)
-            set_url(up);
+            set_url(s, up);
         g_free(up);
         return;
     }
-    char *up = g_path_get_dirname(app.side[0].folder);
-    set_folder(up);
+    char *up = g_path_get_dirname(s->folder);
+    set_folder(s, up);
     g_free(up);
 }
 
 static void browsed(GObject *dialog, GAsyncResult *result, gpointer user)
 {
-    (void)user;
     GFile *f = gtk_file_dialog_select_folder_finish(GTK_FILE_DIALOG(dialog), result, NULL);
     char *path = f ? g_file_get_path(f) : NULL;
     if (path)
-        set_folder(path);
+        set_folder(user, path);
     g_free(path);
     g_clear_object(&f);
 }
 
-static void browse(void)
+static void browse_side(Side *s)
 {
     GtkFileDialog *d = gtk_file_dialog_new();
-    GFile *f = g_file_new_for_path(app.side[0].folder);
+    GFile *f = g_file_new_for_path(s->folder ? s->folder : g_get_home_dir());
     gtk_file_dialog_set_title(d, "Choose a folder");
     gtk_file_dialog_set_initial_folder(d, f);
-    gtk_file_dialog_select_folder(d, app.window, NULL, browsed, NULL);
+    gtk_file_dialog_select_folder(d, app.window, NULL, browsed, s);
     g_object_unref(f);
     g_object_unref(d);
 }
 
-static void pc_opened(GtkColumnView *view, guint position, gpointer user)
+/* The File menu's one, which always means the panel used last. */
+static void browse(void) { browse_side(here()); }
+
+static void side_opened(GtkColumnView *view, guint position, gpointer user)
 {
-    (void)view, (void)user;
-    Row *r = g_list_model_get_item(G_LIST_MODEL(app.side[0].pick), position);
+    Side *s = user;
+    (void)view;
+    Row *r = g_list_model_get_item(G_LIST_MODEL(s->pick), position);
     if (r && r->folder)
-        app.side[0].url ? set_url(r->path) : set_folder(r->path);
-    else if (r && !app.side[0].url)
+        s->kind == PLACE_WEB ? set_url(s, r->path) : set_folder(s, r->path);
+    else if (r && s->kind == PLACE_PC)
         open_in_editor(r);
     g_clear_object(&r);
 }
@@ -722,21 +771,25 @@ static void start(const char *message, Job *j)
     g_async_queue_push(app.worker->jobs, j);
 }
 
-static void clear_drives(void)
+static void clear_drives(Side *s)
 {
-    app.side[1].filling = TRUE;
-    gtk_drop_down_set_model(app.side[1].drives, NULL);
-    app.side[1].filling = FALSE;
-    g_clear_pointer(&app.side[1].drive_list, g_ptr_array_unref);
-    g_list_store_remove_all(app.side[1].files);
+    if (!s)
+        return;
+    s->filling = TRUE;
+    gtk_drop_down_set_model(s->drives, NULL);
+    s->filling = FALSE;
+    g_clear_pointer(&s->drive_list, g_ptr_array_unref);
+    g_list_store_remove_all(s->files);
 }
 
-static void show_files(GPtrArray *files, const char *message)
+static void show_files(Side *s, GPtrArray *files, const char *message)
 {
-    Drive *d = chosen_drive();
-    g_free(app.side[1].drive_letter);
-    app.side[1].drive_letter = g_strdup_printf("%c", d->letter);
-    g_list_store_remove_all(app.side[1].files);
+    Drive *d = side_drive(s);
+    if (!d)
+        return;
+    g_free(s->drive_letter);
+    s->drive_letter = g_strdup_printf("%c", d->letter);
+    g_list_store_remove_all(s->files);
     for (guint i = 0; i < files->len; i++) {
         CpmFile *f = files->pdata[i];
         Row *r = g_object_new(ROW_TYPE, NULL);
@@ -747,7 +800,7 @@ static void show_files(GPtrArray *files, const char *message)
                             : f->read_only            ? "read only"
                             : f->system               ? "system"
                                                       : "");
-        g_list_store_append(app.side[1].files, r);
+        g_list_store_append(s->files, r);
         g_object_unref(r);
     }
     char *text = g_strdup_printf("%s%s%u file%s on %c:", message ? message : "",
@@ -789,26 +842,34 @@ static void done_read_drives(Job *j)
         if (d->letter == j->drive->letter)
             at = i;
     }
-    app.side[1].filling = TRUE;
-    g_clear_pointer(&app.side[1].drive_list, g_ptr_array_unref);
-    app.side[1].drive_list = g_steal_pointer(&j->drives);
-    gtk_drop_down_set_model(app.side[1].drives, G_LIST_MODEL(names));
-    gtk_drop_down_set_selected(app.side[1].drives, at);
-    app.side[1].filling = FALSE;
+    Side *s = j->side;
+    s->filling = TRUE;
+    g_clear_pointer(&s->drive_list, g_ptr_array_unref);
+    s->drive_list = g_steal_pointer(&j->drives);
+    gtk_drop_down_set_model(s->drives, G_LIST_MODEL(names));
+    gtk_drop_down_set_selected(s->drives, at);
+    s->filling = FALSE;
     g_object_unref(names);
-    show_files(j->files, NULL);
+    show_files(s, j->files, NULL);
 }
 
-static void read_drives(gboolean quiet)
+static void read_drives(Side *s, gboolean quiet)
 {
+    if (!s)
+        return;
     Job *j = job_new(run_read_drives, done_read_drives);
-    Drive *d = chosen_drive();
-    j->want = d ? d->letter : app.side[1].drive_letter ? *app.side[1].drive_letter : 0;
+    j->side = s;
+    Drive *d = side_drive(s);
+    j->want = d ? d->letter : s->drive_letter ? *s->drive_letter : 0;
     j->quiet = quiet;
     start("Reading the drives", j);
 }
 
-static void refresh_clicked(void) { read_drives(FALSE); }
+static void refresh_clicked(GtkButton *b, gpointer user)
+{
+    (void)b;
+    read_drives(user, FALSE);
+}
 
 static void run_list(Job *j, Link *l) { j->files = link_list_files(l, j->drive, &j->error); }
 
@@ -817,20 +878,27 @@ static void done_list(Job *j)
     if (j->error)
         complain(j->error->message);
     else
-        show_files(j->files, NULL);
+        show_files(j->side, j->files, NULL);
 }
 
-static void drive_chosen(void)
+static void list_drive(Side *s)
 {
-    Drive *d = chosen_drive();
-    if (app.side[1].filling || !d || !app.worker || app.busy)
+    Drive *d = side_drive(s);
+    if (!s || s->filling || !d || !app.worker || app.busy)
         return;
-    g_list_store_remove_all(app.side[1].files);
+    g_list_store_remove_all(s->files);
     Job *j = job_new(run_list, done_list);
+    j->side = s;
     j->drive = drive_copy(d);
     char *text = g_strdup_printf("Reading %c:", d->letter);
     start(text, j);
     g_free(text);
+}
+
+static void drive_chosen(GObject *o, GParamSpec *ps, gpointer user)
+{
+    (void)o, (void)ps;
+    list_drive(user);
 }
 
 /* --- jobs: copying ------------------------------------------------------- */
@@ -963,7 +1031,7 @@ static void done_copy(Job *j)
     char *text = g_strdup_printf("%sCopied %d file%s %s.", j->cancelled ? "Cancelled. " : "",
                                  j->good, j->good == 1 ? "" : "s", j->files ? where : "to this PC");
     if (j->files)
-        show_files(j->files, text);
+        show_files(j->side, j->files, text);
     else
         say(text);
     if (j->bad->len) {
@@ -972,7 +1040,7 @@ static void done_copy(Job *j)
         g_free(all);
     }
     g_free(text);
-    folder_changed();
+    reload_soon(here());
 }
 
 static Row *cpm_file(const char *name)
@@ -1018,6 +1086,7 @@ static void start_copy(Job *j)
 static Job *copy_job(void (*run)(Job *, Link *))
 {
     Job *j = job_new(run, done_copy);
+    j->side = cpm_panel();
     j->drive = drive_copy(chosen_drive());
     j->convert = gtk_check_button_get_active(GTK_CHECK_BUTTON(app.convert));
     j->items = g_ptr_array_new_with_free_func((GDestroyNotify)item_free);
@@ -1325,7 +1394,7 @@ static void pc_delete(void)
     g_string_free(bad, TRUE);
     g_ptr_array_unref(no_trash);
     g_ptr_array_unref(rows);
-    folder_changed();
+    reload_soon(here());
 }
 
 static void pc_rename(void)
@@ -1346,7 +1415,7 @@ static void pc_rename(void)
         g_clear_error(&e);
         g_clear_object(&done);
         g_object_unref(f);
-        folder_changed();
+        reload_soon(here());
     }
     g_free(name);
     g_free(text);
@@ -1365,7 +1434,7 @@ static void pc_new_folder(void)
             complain(text);
             g_free(text);
         } else
-            folder_changed();
+            reload_soon(here());
         g_free(path);
     }
     g_free(name);
@@ -1422,7 +1491,7 @@ static void done_erase(Job *j)
     char *text = g_strdup_printf("%sErased %d file%s.", j->cancelled ? "Cancelled. " : "",
                                  j->good, j->good == 1 ? "" : "s");
     if (j->files)
-        show_files(j->files, text);
+        show_files(j->side, j->files, text);
     if (j->bad->len || j->error) {
         char *all = g_strdup_printf("%s\n%s", text, j->bad->len ? j->bad->str : j->error->message);
         complain(all);
@@ -1434,6 +1503,7 @@ static void done_erase(Job *j)
 static Job *cpm_job(void (*run)(Job *, Link *), void (*done)(Job *))
 {
     Job *j = job_new(run, done);
+    j->side = cpm_panel();
     j->drive = drive_copy(chosen_drive());
     j->items = g_ptr_array_new_with_free_func((GDestroyNotify)item_free);
     return j;
@@ -1481,7 +1551,7 @@ static void done_rename(Job *j)
 {
     char *text = g_strdup_printf("Renamed %s to %s.", j->folder, j->to);
     if (j->files)
-        show_files(j->files, j->error ? NULL : text);
+        show_files(j->side, j->files, j->error ? NULL : text);
     if (j->error)
         complain(j->error->message);
     g_free(text);
@@ -1693,7 +1763,7 @@ static void disconnect_port(const char *message)
     app.connected = app.busy = FALSE;
     if (w)
         worker_stop(w);
-    clear_drives();
+    clear_drives(cpm_panel());
     say(message);
     update_buttons();
 }
@@ -1881,7 +1951,7 @@ static void run_boot_go(Job *j, Link *l) { link_boot_go(l, j->boot, &j->error); 
 
 static void done_boot_go(Job *j)
 {
-    clear_drives();
+    clear_drives(cpm_panel());
     if (j->error) {
         complain(j->error->message);
         return;
@@ -1889,7 +1959,7 @@ static void done_boot_go(Job *j)
     /* The drive letters move with the slice, so they are read again. Fuzix and
      * the ROM programs have no CP/M prompt to read them from. */
     if (app.where == WHERE_CPM) {
-        read_drives(TRUE);
+        read_drives(cpm_panel(), TRUE);
     } else {
         char *text = link_where_text(app.where, app.where_app);
         say(text);
@@ -2358,14 +2428,15 @@ static void web_busy(gboolean on, const char *message)
 
 static void web_listed(GPtrArray *items, GBytes *data, GError *e, gpointer user)
 {
-    (void)data, (void)user;
+    Side *s = user;
+    (void)data;
     if (e) {
         web_busy(FALSE, "Could not read the page.");
         if (!g_error_matches(e, G_IO_ERROR, G_IO_ERROR_CANCELLED))
             complain(e->message);
         return;
     }
-    g_list_store_remove_all(app.side[0].files);
+    g_list_store_remove_all(s->files);
     for (guint i = 0; i < items->len; i++) {
         WebItem *w = items->pdata[i];
         Row *r = g_object_new(ROW_TYPE, NULL);
@@ -2375,7 +2446,7 @@ static void web_listed(GPtrArray *items, GBytes *data, GError *e, gpointer user)
         r->read_only = TRUE;
         /* A page does not say how big a file is, and asking would be a visit each. */
         r->size = -1;
-        g_list_store_append(app.side[0].files, r);
+        g_list_store_append(s->files, r);
         g_object_unref(r);
     }
     char *text = g_strdup_printf("%u thing%s on the page", items->len,
@@ -2384,19 +2455,20 @@ static void web_listed(GPtrArray *items, GBytes *data, GError *e, gpointer user)
     g_free(text);
 }
 
-static void set_url(const char *url)
+static void set_url(Side *s, const char *url)
 {
-    g_free(app.side[0].url);
-    app.side[0].url = g_strdup(url);
-    app.side[0].kind = PLACE_WEB;
-    g_clear_object(&app.side[0].watch);          /* nothing local to watch while a page is showing */
-    gtk_editable_set_text(GTK_EDITABLE(app.side[0].path), app.side[0].url);
-    gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(app.side[0].pick));
-    g_list_store_remove_all(app.side[0].files);
-    char *text = g_strdup_printf("Reading %s", app.side[0].url);
+    g_free(s->url);
+    s->url = g_strdup(url);
+    s->kind = PLACE_WEB;
+    place_shown(s);
+    g_clear_object(&s->watch);          /* nothing local to watch while a page is showing */
+    gtk_editable_set_text(GTK_EDITABLE(s->path), s->url);
+    gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(s->pick));
+    g_list_store_remove_all(s->files);
+    char *text = g_strdup_printf("Reading %s", s->url);
     web_busy(TRUE, text);
     g_free(text);
-    web_list(app.side[0].url, web_listed, NULL);
+    web_list(s->url, web_listed, s);
 }
 
 /* --- fetching before doing something with it ----------------------------- */
@@ -2816,7 +2888,7 @@ static gboolean deliver(gpointer data)
         app.connected = TRUE;
         log_session(app.worker->port);
         gtk_widget_grab_focus(app.term);
-        read_drives(TRUE);
+        read_drives(cpm_panel(), TRUE);
         break;
     case MSG_LOST: {
         char *text = g_steal_pointer(&m->text);
@@ -3080,7 +3152,7 @@ static GtkWidget *build_panes(void)
     add_column(app.side[0].view, "Size", COL_SIZE, 90);
     add_column(app.side[0].view, "Date", COL_DATE, 150);
     gtk_column_view_sort_by_column(app.side[0].view, name, GTK_SORT_ASCENDING);
-    g_signal_connect(app.side[0].view, "activate", G_CALLBACK(pc_opened), NULL);
+    g_signal_connect(app.side[0].view, "activate", G_CALLBACK(side_opened), NULL);
     g_signal_connect(app.side[0].pick, "selection-changed", G_CALLBACK(pc_picked), NULL);
     add_right_click(app.side[0].view, FALSE);
     add(left, bar);
@@ -3239,7 +3311,7 @@ static void done_cmd(Job *j)
     say("Done.");
     /* The line may have made or erased files, so the CP/M list is read again. */
     if (app.where == WHERE_CPM && chosen_drive())
-        drive_chosen();
+        list_drive(cpm_panel());
 }
 
 /*
@@ -3773,7 +3845,7 @@ static void build_window(GtkApplication *gtk)
     g_signal_connect(app.window, "close-request", G_CALLBACK(close_window), NULL);
 
     char *folder = g_key_file_get_string(app.settings, "window", "folder", NULL);
-    set_folder(folder ? folder : g_get_home_dir());
+    set_folder(&app.side[0], folder ? folder : g_get_home_dir());
     g_free(folder);
     find_ports();
     show_boot_list();

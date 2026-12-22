@@ -83,6 +83,31 @@ You can see each CP/M command in the terminal as PIPLine types it.
 * It works in the user area that the prompt is in, normally 0.
 * In the terminal, Ctrl+Shift+C copies, Ctrl+Shift+V pastes, and Shift+Page Up
   scrolls back.
+* **Boot to** and **Boot** start something else on the machine. PIPLine first
+  gets it to the Boot prompt, then types your choice. It asks before it does
+  anything, because everything running on the machine stops and the CP/M drive
+  letters change. Afterwards it reads the drive letters again.
+  * From a CP/M prompt it runs RomWBW's own `REBOOT /W`.
+  * From Forth it types `bye`, from either BASIC `BYE`, and in the Monitor `B`.
+    All of those ask RomWBW to restart, so the Boot prompt comes back on its
+    own. The Monitor's `B` is a cold start, so the whole list of cards prints
+    again on the way, and that takes longer.
+  * Anything else, Fuzix included, it cannot leave on its own, and it says so
+    instead of guessing. Get the machine to its Boot prompt yourself and press
+    **Boot** again.
+* **Set up...**, also in **Config > Boot choices**, is the list behind that
+  button. **Ask the machine** goes to the Boot prompt and reads the loader's own
+  menu, plus every slice that carries a RomWBW boot record, and adds anything
+  new. Name them what you like.
+  * A Fuzix slice carries no RomWBW boot record, so the loader cannot see it and
+    you add that one by hand. Fuzix also asks `bootdev:` once it starts, so put
+    the answer, `hda3`, in the **Then answer with** box.
+  * Slices with no label of their own come in with no name. `SLABEL` on the
+    machine sets a real label if you want one.
+  * The loader's `I`, `W` and `X` are left off the button on purpose. `I` moves
+    the console to another port and the screen goes dead, `W` writes the
+    settings kept in the clock chip, and `X` writes the ROM. You can still type
+    any of them in the terminal.
 * **Config > Colours and text size** sets the text colour, background and text
   size of each file list and of the terminal. With **Fit the terminal text to
   the pane** ticked, the terminal uses the largest text that shows the whole
@@ -102,7 +127,9 @@ An RCBus system with an SC722 Z180 CPU card at 18.432 MHz, running RomWBW.
 
 It types `ASSIGN` to find the drive letters, `STAT` to list files, and `XM` to
 copy with XMODEM. The drive letters change with the slice that was started, so
-it reads them again each time the terminal has been used.
+it reads them again each time the terminal has been used. To change what the
+machine is running it uses `REBOOT /W`, then the loader's own `H` and `S` to
+find out what can be started. All of those are RomWBW's own tools.
 
 | File | What it is |
 |---|---|

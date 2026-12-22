@@ -47,6 +47,18 @@ typedef enum {
     WHERE_BOOTDEV,              /* Fuzix, asking bootdev: */
 } Where;
 
+/*
+ * One thing the loader can be asked to start. Either a key at the Boot prompt
+ * (M for the Monitor, C for CP/M 2.2) or a disk slice typed as unit.slice.
+ */
+typedef struct {
+    char key;                   /* loader key, or 0 for a disk slice */
+    int unit, slice;            /* used when key is 0 */
+    char *name;                 /* what to show: "Monitor", "ZPM3" */
+    char *answer;               /* typed after it starts, for Fuzix's bootdev: */
+    gboolean offer;             /* FALSE for loader keys that must not go on a button */
+} BootItem;
+
 /* Ports. Text and names. These need no machine. */
 char **link_find_ports(void);
 char *link_cpm_name(const char *name, GHashTable *taken);
@@ -56,6 +68,16 @@ gboolean link_ends_in_prompt(const char *text);
 GPtrArray *link_parse_files(const char *stat_output, char letter);
 Where link_classify(const char *screen, const char *app);
 char *link_where_text(Where w, const char *app);
+GPtrArray *link_parse_boot_help(const char *help_output);
+GPtrArray *link_parse_slices(const char *slice_output);
+const char *link_leave_text(const char *app);   /* what leaves a ROM app, or NULL */
+
+BootItem *boot_item_new(void);
+BootItem *boot_item_copy(const BootItem *b);
+void boot_item_free(BootItem *b);
+char *boot_item_label(const BootItem *b);       /* "2.0  ZPM3", "M  Monitor" */
+char *boot_item_command(const BootItem *b);     /* what gets typed: "2.0", "M" */
+
 Drive *drive_copy(const Drive *d);
 void drive_free(Drive *d);
 gboolean drive_is_rom(const Drive *d);
@@ -73,6 +95,15 @@ void link_touched(Link *l);                     /* the user typed something */
 gboolean link_at_prompt(Link *l);
 Where link_where(Link *l);                      /* no typing: reads the screen */
 const char *link_app(Link *l);                  /* ROM application started, or NULL */
+
+/*
+ * The loader. link_to_boot gets from a CP/M prompt to the Boot prompt, which
+ * throws away whatever was running. The other two want the Boot prompt already.
+ */
+gboolean link_to_boot(Link *l, GError **error);
+GPtrArray *link_boot_help(Link *l, GError **error);
+GPtrArray *link_boot_slices(Link *l, GError **error);
+gboolean link_boot_go(Link *l, const BootItem *b, GError **error);
 
 /* Jobs. Each one wants the machine at a CP/M prompt. */
 GPtrArray *link_read_drives(Link *l, GError **error);

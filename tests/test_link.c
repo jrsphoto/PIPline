@@ -82,6 +82,23 @@ static void test_stat(void)
     g_ptr_array_unref(files);
 }
 
+/* The loader's menu, as RomWBW's romldr.asm prints it. */
+#define BOOT_HELP \
+    "H\r\n" \
+    "\r\n  <u>[.<s>]   - Boot from Disk <Unit>[.<Slice>]" \
+    "\r\n  D           - Device Inventory" \
+    "\r\n  S           - Slice Inventory" \
+    "\r\n  W           - RomWBW Configure" \
+    "\r\n  M           - Monitor" \
+    "\r\n  C           - CP/M 2.2" \
+    "\r\n  Z           - Z-System" \
+    "\r\n  F           - Forth" \
+    "\r\n  X           - XModem Flash Updater" \
+    "\r\n  I <u> [<b>] - Console Interface <Unit> [<Baud>]" \
+    "\r\n  V [<v>]     - View/Set HBIOS Diagnostic [Verbosity>]" \
+    "\r\n  R           - Reboot System" \
+    "\r\n\r\nBoot [H=Help]: "
+
 static void test_where(void)
 {
     /* The Boot prompt wins wherever it appears. */
@@ -114,6 +131,80 @@ static void test_where(void)
     g_free(text);
 }
 
+static void test_leave(void)
+{
+    /* Forth's word is lowercase in the ROM, and CamelForth is case sensitive. */
+    g_assert_cmpstr(link_leave_text("Forth"), ==, "bye");
+    g_assert_cmpstr(link_leave_text("BASIC"), ==, "BYE");
+    g_assert_cmpstr(link_leave_text("Tasty BASIC"), ==, "BYE");
+    g_assert_cmpstr(link_leave_text("Monitor"), ==, "B");
+    /* Nothing is guessed for the rest: the window says so instead. */
+    g_assert_null(link_leave_text("Play a Game"));
+    g_assert_null(link_leave_text("CP/M 2.2"));
+    g_assert_null(link_leave_text(NULL));
+}
+
+static const BootItem *find_key(GPtrArray *items, char key)
+{
+    for (guint i = 0; i < items->len; i++)
+        if (((BootItem *)items->pdata[i])->key == key)
+            return items->pdata[i];
+    return NULL;
+}
+
+static void test_boot_help(void)
+{
+    GPtrArray *items = link_parse_boot_help(BOOT_HELP);
+
+    /* Entries that need arguments are left out, and so is the disk-boot line. */
+    g_assert_null(find_key(items, 'I'));
+    g_assert_null(find_key(items, 'V'));
+    for (guint i = 0; i < items->len; i++)
+        g_assert_cmpint(((BootItem *)items->pdata[i])->unit, ==, 0);
+
+    const BootItem *mon = find_key(items, 'M');
+    g_assert_nonnull(mon);
+    g_assert_cmpstr(mon->name, ==, "Monitor");
+    g_assert_true(mon->offer);
+    g_assert_cmpstr(find_key(items, 'C')->name, ==, "CP/M 2.2");
+    g_assert_true(find_key(items, 'F')->offer);
+
+    /* These are read, so they can be shown, but never put on a button. */
+    g_assert_false(find_key(items, 'W')->offer);        /* writes the clock chip settings */
+    g_assert_false(find_key(items, 'X')->offer);        /* writes the ROM */
+    g_assert_false(find_key(items, 'R')->offer);        /* reboots, boots nothing */
+    g_assert_false(find_key(items, 'S')->offer);        /* prints and comes back */
+
+    char *label = boot_item_label(mon), *cmd = boot_item_command(mon);
+    g_assert_cmpstr(label, ==, "M  Monitor");
+    g_assert_cmpstr(cmd, ==, "M");
+    g_free(label);
+    g_free(cmd);
+    g_ptr_array_unref(items);
+}
+
+static void test_slices(void)
+{
+    GPtrArray *items = link_parse_slices(
+        "S\r\n\r\nUn.Sl Label           \r\n----- ----------------\r\n"
+        "2.0   Unlabeled\r\n2.1   Unlabeled\r\n0.12  CP/M 3\r\n\r\nBoot [H=Help]: ");
+    g_assert_cmpint(items->len, ==, 3);
+    BootItem *a = items->pdata[0], *c = items->pdata[2];
+    g_assert_cmpint(a->unit, ==, 2);
+    g_assert_cmpint(a->slice, ==, 0);
+    g_assert_cmpint(a->key, ==, 0);
+    g_assert_null(a->name);                 /* "Unlabeled" is not a name */
+    g_assert_cmpint(c->slice, ==, 12);
+    g_assert_cmpstr(c->name, ==, "CP/M 3");
+
+    char *label = boot_item_label(c), *cmd = boot_item_command(c);
+    g_assert_cmpstr(label, ==, "0.12  CP/M 3");
+    g_assert_cmpstr(cmd, ==, "0.12");
+    g_free(label);
+    g_free(cmd);
+    g_ptr_array_unref(items);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -122,5 +213,8 @@ int main(int argc, char **argv)
     g_test_add_func("/prompts", test_prompts);
     g_test_add_func("/stat", test_stat);
     g_test_add_func("/where", test_where);
+    g_test_add_func("/leave", test_leave);
+    g_test_add_func("/boot-help", test_boot_help);
+    g_test_add_func("/slices", test_slices);
     return g_test_run();
 }

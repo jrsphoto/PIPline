@@ -460,6 +460,141 @@ Where link_classify(const char *screen, const char *app)
     return blank(screen) ? WHERE_UNKNOWN : WHERE_BUSY;
 }
 
+/* --- things the loader can start ----------------------------------------- */
+
+/*
+ * Loader keys that must not be put on a button.
+ *
+ *   I  moves the console to another serial port. The screen goes dead, and
+ *      only a reset brings it back
+ *   W  RomWBW Configure writes the settings kept in the clock chip
+ *   X  the flash updater writes the ROM itself
+ *   N  network boot waits for a server that may not be there
+ *   R  reboot, and D and S, which print and come straight back. None of them
+ *      start anything, so they do not belong in a list of things to boot
+ *
+ * Nothing stops any of these being typed in the terminal by hand. They are
+ * only kept off the button.
+ */
+static const char no_button[] = "IWXNRDS";
+
+/*
+ * What to type to leave a ROM application and get the Boot prompt back. Each
+ * one asks HBIOS for a restart, so the loader comes back by itself.
+ *
+ * Forth's word is lowercase in the dictionary, and CamelForth compares names
+ * byte for byte, so BYE in capitals is not found. Checked against the word in
+ * the built ROM, not just the source.
+ *
+ * The Monitor's B asks for a cold start rather than a warm one, so the whole
+ * device list prints again, and the console can move to a video card on the
+ * way. The wait below sends the two spaces that ask for it back.
+ */
+static const struct { const char *app, *leave; } leaves[] = {
+    { "Monitor",     "B"   },
+    { "Forth",       "bye" },
+    { "BASIC",       "BYE" },
+    { "Tasty BASIC", "BYE" },
+};
+
+const char *link_leave_text(const char *app)
+{
+    for (gsize i = 0; app && i < G_N_ELEMENTS(leaves); i++)
+        if (!strcmp(app, leaves[i].app))
+            return leaves[i].leave;
+    return NULL;
+}
+
+BootItem *boot_item_new(void)
+{
+    BootItem *b = g_new0(BootItem, 1);
+    b->offer = TRUE;
+    return b;
+}
+
+BootItem *boot_item_copy(const BootItem *b)
+{
+    BootItem *n = g_new(BootItem, 1);
+    *n = *b;
+    n->name = g_strdup(b->name);
+    n->answer = g_strdup(b->answer);
+    return n;
+}
+
+void boot_item_free(BootItem *b)
+{
+    if (b) {
+        g_free(b->name);
+        g_free(b->answer);
+    }
+    g_free(b);
+}
+
+char *boot_item_command(const BootItem *b)
+{
+    return b->key ? g_strdup_printf("%c", b->key) : g_strdup_printf("%d.%d", b->unit, b->slice);
+}
+
+char *boot_item_label(const BootItem *b)
+{
+    char *cmd = boot_item_command(b);
+    char *out = b->name && *b->name ? g_strdup_printf("%s  %s", cmd, b->name) : g_strdup(cmd);
+    g_free(cmd);
+    return out;
+}
+
+/*
+ * Read the loader's own help. Each line is two spaces, the key, spaces, " - "
+ * and the name. Only a key that stands alone is taken: that leaves out
+ * "<u>[.<s>]", and also "I <u> [<b>]" and "V [<v>]", which need arguments.
+ */
+GPtrArray *link_parse_boot_help(const char *out)
+{
+    GPtrArray *items = g_ptr_array_new_with_free_func((GDestroyNotify)boot_item_free);
+    GMatchInfo *m;
+    g_regex_match(regex("^  ([A-Za-z])\\s+-\\s+(\\S[^\\r\\n]*?)\\s*$", G_REGEX_MULTILINE),
+                  out, 0, &m);
+    for (; g_match_info_matches(m); g_match_info_next(m, NULL)) {
+        char **g = g_match_info_fetch_all(m);
+        BootItem *b = boot_item_new();
+        b->key = g_ascii_toupper(g[1][0]);
+        b->name = g_strdup(g[2]);
+        b->offer = strchr(no_button, b->key) == NULL;
+        g_ptr_array_add(items, b);
+        g_strfreev(g);
+    }
+    g_match_info_free(m);
+    return items;
+}
+
+/*
+ * Read the loader's Slice Inventory, which lists only slices carrying a RomWBW
+ * boot record. A Fuzix slice has none, so it is not in here.
+ *
+ *   Un.Sl Label
+ *   ----- ----------------
+ *   2.0   Unlabeled
+ */
+GPtrArray *link_parse_slices(const char *out)
+{
+    GPtrArray *items = g_ptr_array_new_with_free_func((GDestroyNotify)boot_item_free);
+    GMatchInfo *m;
+    g_regex_match(regex("^\\s*(\\d+)\\.(\\d+)\\s+(\\S[^\\r\\n]*?)\\s*$", G_REGEX_MULTILINE),
+                  out, 0, &m);
+    for (; g_match_info_matches(m); g_match_info_next(m, NULL)) {
+        char **g = g_match_info_fetch_all(m);
+        BootItem *b = boot_item_new();
+        b->unit = atoi(g[1]);
+        b->slice = atoi(g[2]);
+        /* "Unlabeled" is what the disk says when nobody has run SLABEL on it. */
+        b->name = strcmp(g[3], "Unlabeled") ? g_strdup(g[3]) : NULL;
+        g_ptr_array_add(items, b);
+        g_strfreev(g);
+    }
+    g_match_info_free(m);
+    return items;
+}
+
 char *link_where_text(Where w, const char *app)
 {
     switch (w) {
@@ -1274,3 +1409,168 @@ gboolean link_rename(Link *l, const Drive *d, const char *from, const char *to, 
     return ok;
 }
 
+/* --- the loader ---------------------------------------------------------- */
+
+/*
+ * Wait until the machine stops printing and is somewhere that can be named.
+ * Booting prints a lot, so this waits for quiet rather than for one pattern.
+ */
+static gboolean settle(Link *l, double seconds, GError **error)
+{
+    double end = now() + seconds, last = now();
+    while (carry_on(l, error)) {
+        if (read_text(l, NULL)) {
+            last = now();
+        } else if (now() - last > 0.3) {
+            Where w = link_where(l);
+            if (w != WHERE_BUSY && w != WHERE_UNKNOWN)
+                return TRUE;
+        }
+        if (now() > end) {
+            FAIL(error, "The machine has not come back to a prompt. Look at the terminal.");
+            return FALSE;
+        }
+    }
+    return FALSE;
+}
+
+/* Type a loader command and collect what it prints, up to the Boot prompt. */
+static char *boot_command(Link *l, const char *text, double quiet, GError **error)
+{
+    enter(l, text);
+    GString *out = g_string_new(NULL);
+    double last = now();
+    while (carry_on(l, error)) {
+        if (read_text(l, out)) {
+            last = now();
+        } else if (now() - last > 0.2 && link_where(l) == WHERE_BOOT) {
+            char *clean = strip_ansi(out->str);
+            g_string_free(out, TRUE);
+            return clean;
+        } else if (now() - last > quiet) {
+            FAIL(error, "The loader did not come back to the Boot prompt.");
+            break;
+        }
+    }
+    g_string_free(out, TRUE);
+    return NULL;
+}
+
+/*
+ * Get to the Boot prompt, which throws away whatever was running. REBOOT is a
+ * RomWBW tool and lives on the ROM disk, so nothing has to be installed.
+ *
+ * After the restart the console can land on a video card instead of this serial
+ * port, and then nothing more arrives here. Two spaces ask the loader to move
+ * the console back, which is what the "Move console here" button sends. They do
+ * no harm when the console is already here: the loader skips leading spaces.
+ */
+gboolean link_to_boot(Link *l, GError **error)
+{
+    read_text(l, NULL);
+    Where w = link_where(l);
+    if (w == WHERE_BOOT)
+        return TRUE;
+
+    char *text = NULL;
+    if (w == WHERE_MONITOR || w == WHERE_APP) {
+        /* A ROM program has no CP/M prompt, so REBOOT cannot be run from it. */
+        const char *leave = link_leave_text(l->app);
+        if (!leave) {
+            FAIL(error, "PIPLine does not know how to leave %s. Get the machine to its Boot "
+                        "prompt in the terminal, then press Boot again.",
+                 l->app ? l->app : "the program that is running");
+            return FALSE;
+        }
+        text = g_strdup(leave);
+    } else if (w == WHERE_CPM || w == WHERE_UNKNOWN) {
+        if (!l->rom ? !find_drives(l, error) : !need_prompt(l, error))
+            return FALSE;
+        text = g_strdup_printf("%c:REBOOT /W", l->rom);
+    } else if (w == WHERE_BOOTDEV) {
+        FAIL(error, "Fuzix is starting and is waiting for an answer. Press reset on the machine "
+                    "to get the Boot prompt back.");
+        return FALSE;
+    } else {
+        FAIL(error, "A program is running on the machine. Finish it, or clear the line you "
+                    "started, then press Boot again.");
+        return FALSE;
+    }
+    enter(l, text);
+    g_free(text);
+    l->stale = TRUE;
+    double end = now() + 30;
+    gboolean asked = FALSE;
+    while (carry_on(l, error)) {
+        read_text(l, NULL);
+        if (link_where(l) == WHERE_BOOT)
+            return TRUE;
+        if (!asked && now() > end - 20) {
+            link_write(l, "  ", 2);
+            asked = TRUE;
+        }
+        if (now() > end) {
+            FAIL(error, "The machine did not reach the Boot prompt. If its console is on the "
+                        "video screen, press Move console here, then try again.");
+            return FALSE;
+        }
+    }
+    return FALSE;
+}
+
+/* The loader's own menu. Pressing H prints it and comes straight back. */
+GPtrArray *link_boot_help(Link *l, GError **error)
+{
+    if (link_where(l) != WHERE_BOOT) {
+        FAIL(error, "The machine is not at the Boot prompt.");
+        return NULL;
+    }
+    char *out = boot_command(l, "H", 10, error);
+    if (!out)
+        return NULL;
+    GPtrArray *items = link_parse_boot_help(out);
+    g_free(out);
+    if (!items->len) {
+        FAIL(error, "The loader's list of choices could not be read.");
+        g_clear_pointer(&items, g_ptr_array_unref);
+    }
+    return items;
+}
+
+/*
+ * The loader's Slice Inventory. It reads the boot record of every slice on
+ * every disk, so it is slow, and it prints nothing while it works.
+ */
+GPtrArray *link_boot_slices(Link *l, GError **error)
+{
+    if (link_where(l) != WHERE_BOOT) {
+        FAIL(error, "The machine is not at the Boot prompt.");
+        return NULL;
+    }
+    char *out = boot_command(l, "S", 90, error);
+    if (!out)
+        return NULL;
+    GPtrArray *items = link_parse_slices(out);
+    g_free(out);
+    return items;
+}
+
+/* Start one thing. Everything that was running is gone after this. */
+gboolean link_boot_go(Link *l, const BootItem *b, GError **error)
+{
+    if (!link_to_boot(l, error))
+        return FALSE;
+    char *cmd = boot_item_command(b);
+    enter(l, cmd);
+    g_free(cmd);
+    l->stale = TRUE;                /* the drive letters move with the slice */
+    if (!settle(l, 60, error))
+        return FALSE;
+    /* Fuzix then asks which partition holds the files. */
+    if (b->answer && *b->answer && link_where(l) == WHERE_BOOTDEV) {
+        enter(l, b->answer);
+        if (!settle(l, 60, error))
+            return FALSE;
+    }
+    return TRUE;
+}

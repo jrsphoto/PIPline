@@ -70,6 +70,8 @@ struct Job {
     GString *bad;
     Worker *worker;                     /* these two are for on_progress */
     char *label;
+    BootItem *boot;                     /* what to start */
+    GPtrArray *found;                   /* what the loader says it can start */
 };
 
 struct Worker {
@@ -109,8 +111,11 @@ static struct {
     GtkCssProvider *look_css;
     GtkWidget *look_window;
     gboolean filling_look;
-    /* where the machine is */
-    GtkWidget *where_label;
+    /* the loader */
+    GtkDropDown *boots;
+    GtkWidget *boot_go, *boot_setup, *where_label;
+    GPtrArray *boot_list;               /* BootItem, saved in the settings */
+    GtkWidget *boot_window, *boot_rows;
     Where where;
     char *where_app;
     /* command line */
@@ -156,6 +161,8 @@ static void job_free(Job *j)
     g_clear_pointer(&j->drives, g_ptr_array_unref);
     g_clear_pointer(&j->files, g_ptr_array_unref);
     g_clear_pointer(&j->items, g_ptr_array_unref);
+    g_clear_pointer(&j->boot, boot_item_free);
+    g_clear_pointer(&j->found, g_ptr_array_unref);
     g_string_free(j->bad, TRUE);
     g_free(j);
 }
@@ -323,6 +330,7 @@ static void show_tips(gboolean on)
 static GtkWidget *hbox(void) { return gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6); }
 static GtkWidget *vbox(void) { return gtk_box_new(GTK_ORIENTATION_VERTICAL, 6); }
 static void add(GtkWidget *box, GtkWidget *child) { gtk_box_append(GTK_BOX(box), child); }
+static GtkWidget *button(const char *label, const char *tip, GCallback clicked);
 
 /* --- messages to the user ------------------------------------------------ */
 
@@ -442,10 +450,16 @@ static void update_buttons(void)
     gtk_widget_set_visible(app.bar, app.busy);
     gtk_widget_set_visible(app.cancel, app.busy);
 
+    /* Where the machine is, and what can be started on it. */
     char *where = app.connected ? link_where_text(app.where, app.where_app)
                                 : g_strdup("Not connected");
     gtk_label_set_text(GTK_LABEL(app.where_label), where);
     g_free(where);
+    gboolean have_targets = app.boot_list && app.boot_list->len > 0;
+    gtk_widget_set_sensitive(GTK_WIDGET(app.boots), have_targets);
+    gtk_widget_set_sensitive(app.boot_go, ready && have_targets);
+    if (app.boot_setup)
+        gtk_widget_set_sensitive(app.boot_setup, ready);
 
     /* Delete, Rename and View work on the list that was used last. */
     guint n_pc = picked_count(app.pc_pick), n_cpm = picked_count(app.cpm_pick);
@@ -1612,6 +1626,427 @@ static void type_bytes(const char *data, gsize len)
 
 static void takeover_clicked(void) { type_bytes("  ", 2); }
 
+/* --- the loader ---------------------------------------------------------- */
+
+/*
+ * A saved boot target, written as command|name|answer:
+ *   2.0|ZPM3|          a disk slice
+ *   M|Monitor|         a key at the Boot prompt
+ *   2.8|Fuzix|hda3     a slice that asks a question once it starts
+ */
+static BootItem *boot_from_string(const char *text)
+{
+    char **part = g_strsplit(text, "|", 3);
+    BootItem *b = NULL;
+    if (part[0] && *part[0]) {
+        b = boot_item_new();
+        if (strchr(part[0], '.'))
+            sscanf(part[0], "%d.%d", &b->unit, &b->slice);
+        else
+            b->key = g_ascii_toupper(part[0][0]);
+        if (part[1] && *part[1])
+            b->name = g_strdup(part[1]);
+        if (part[2] && *part[2])
+            b->answer = g_strdup(part[2]);
+    }
+    g_strfreev(part);
+    return b;
+}
+
+static char *boot_to_string(const BootItem *b)
+{
+    char *cmd = boot_item_command(b);
+    char *out = g_strdup_printf("%s|%s|%s", cmd, b->name ? b->name : "",
+                                b->answer ? b->answer : "");
+    g_free(cmd);
+    return out;
+}
+
+static gboolean same_target(const BootItem *a, const BootItem *b)
+{
+    return a->key == b->key && a->unit == b->unit && a->slice == b->slice;
+}
+
+static void load_boot_list(void)
+{
+    app.boot_list = g_ptr_array_new_with_free_func((GDestroyNotify)boot_item_free);
+    char **saved = g_key_file_get_string_list(app.settings, "boot", "targets", NULL, NULL);
+    for (char **p = saved; p && *p; p++) {
+        BootItem *b = boot_from_string(*p);
+        if (b)
+            g_ptr_array_add(app.boot_list, b);
+    }
+    g_strfreev(saved);
+}
+
+static void save_boot_list(void)
+{
+    GStrvBuilder *out = g_strv_builder_new();
+    for (guint i = 0; i < app.boot_list->len; i++) {
+        char *text = boot_to_string(app.boot_list->pdata[i]);
+        g_strv_builder_add(out, text);
+        g_free(text);
+    }
+    char **list = g_strv_builder_unref_to_strv(out);
+    g_key_file_set_string_list(app.settings, "boot", "targets",
+                               (const char *const *)list, g_strv_length(list));
+    g_strfreev(list);
+}
+
+static void fill_boot_rows(void);
+
+/* The drop-down, keeping the choice that was made if it is still in the list. */
+static void show_boot_list(void)
+{
+    guint was = gtk_drop_down_get_selected(app.boots);
+    GtkStringList *labels = gtk_string_list_new(NULL);
+    for (guint i = 0; i < app.boot_list->len; i++)
+        gtk_string_list_take(labels, boot_item_label(app.boot_list->pdata[i]));
+    if (!app.boot_list->len)
+        gtk_string_list_append(labels, "Nothing set up yet");
+    gtk_drop_down_set_model(app.boots, G_LIST_MODEL(labels));
+    gtk_drop_down_set_selected(app.boots, was < app.boot_list->len ? was : 0);
+    g_object_unref(labels);
+    fill_boot_rows();
+    update_buttons();
+}
+
+/* Ask the loader what it can start, and add anything new to the saved list. */
+static void run_boot_look(Job *j, Link *l)
+{
+    if (!link_to_boot(l, &j->error))
+        return;
+    j->found = link_boot_help(l, &j->error);
+    if (!j->found)
+        return;
+    /* The slice list is a bonus. Without it the menu is still worth keeping. */
+    GPtrArray *slices = link_boot_slices(l, NULL);
+    for (guint i = 0; slices && i < slices->len; i++)
+        g_ptr_array_add(j->found, boot_item_copy(slices->pdata[i]));
+    g_clear_pointer(&slices, g_ptr_array_unref);
+}
+
+static void done_boot_look(Job *j)
+{
+    if (j->error) {
+        complain(j->error->message);
+        return;
+    }
+    int added = 0;
+    for (guint i = 0; i < j->found->len; i++) {
+        BootItem *f = j->found->pdata[i];
+        if (!f->offer)
+            continue;
+        gboolean have = FALSE;
+        for (guint k = 0; k < app.boot_list->len; k++)
+            have |= same_target(app.boot_list->pdata[k], f);
+        if (!have) {
+            g_ptr_array_add(app.boot_list, boot_item_copy(f));
+            added++;
+        }
+    }
+    save_boot_list();
+    show_boot_list();
+    if (added) {
+        char *text = g_strdup_printf(added == 1 ? "Added %d thing the machine can start."
+                                                : "Added %d things the machine can start.", added);
+        say(text);
+        g_free(text);
+    } else {
+        say("The machine offered nothing that is not in the list already.");
+    }
+}
+
+static void boot_look(void)
+{
+    if (!app.connected || app.busy)
+        return;
+    if (!confirm("Ask the machine what it can start?",
+                 "The machine goes to its Boot prompt, so everything running on it stops.\n\n"
+                 "Reading the list of slices takes a while, because the loader looks at every "
+                 "slice on every disk.", NULL, "Ask the machine"))
+        return;
+    start("Asking the machine...", job_new(run_boot_look, done_boot_look));
+}
+
+static void run_boot_go(Job *j, Link *l) { link_boot_go(l, j->boot, &j->error); }
+
+static void done_boot_go(Job *j)
+{
+    clear_drives();
+    if (j->error) {
+        complain(j->error->message);
+        return;
+    }
+    /* The drive letters move with the slice, so they are read again. Fuzix and
+     * the ROM programs have no CP/M prompt to read them from. */
+    if (app.where == WHERE_CPM) {
+        read_drives(TRUE);
+    } else {
+        char *text = link_where_text(app.where, app.where_app);
+        say(text);
+        g_free(text);
+    }
+}
+
+static void boot_clicked(void)
+{
+    guint at = gtk_drop_down_get_selected(app.boots);
+    if (!app.connected || app.busy || at >= app.boot_list->len)
+        return;
+    char *label = boot_item_label(app.boot_list->pdata[at]);
+    char *text = g_strdup_printf("Everything running on the machine stops, and the CP/M drive "
+                                 "letters change.\n\nStart: %s", label);
+    if (confirm("Boot the machine?", text, NULL, "Boot")) {
+        Job *j = job_new(run_boot_go, done_boot_go);
+        j->boot = boot_item_copy(app.boot_list->pdata[at]);
+        char *message = g_strdup_printf("Starting %s...", label);
+        start(message, j);
+        g_free(message);
+    }
+    g_free(text);
+    g_free(label);
+}
+
+/* --- setting up the list ------------------------------------------------- */
+
+typedef struct {
+    GMainLoop *loop;
+    GtkWidget *cmd, *name, *answer;
+    BootItem *made;
+} BootQuestion;
+
+static void boot_edit_ok(BootQuestion *q)
+{
+    char *cmd = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(q->cmd))));
+    int unit, slice;
+    BootItem *b = boot_item_new();
+    if (g_ascii_isalpha(cmd[0]) && !cmd[1]) {
+        b->key = g_ascii_toupper(cmd[0]);
+    } else if (sscanf(cmd, "%d.%d", &unit, &slice) == 2 && unit >= 0 && slice >= 0) {
+        b->unit = unit;
+        b->slice = slice;
+    } else {
+        complain("Type either one letter from the Boot prompt, such as M for the Monitor, "
+                 "or a disk unit and slice, such as 2.0.");
+        boot_item_free(b);
+        g_free(cmd);
+        return;
+    }
+    char *name = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(q->name))));
+    char *answer = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(q->answer))));
+    b->name = *name ? g_strdup(name) : NULL;
+    b->answer = *answer ? g_strdup(answer) : NULL;
+    g_free(name);
+    g_free(answer);
+    q->made = b;
+    g_free(cmd);
+    gtk_window_close(GTK_WINDOW(gtk_widget_get_root(q->cmd)));
+}
+
+static void boot_edit_closed(BootQuestion *q) { g_main_loop_quit(q->loop); }
+
+static GtkWidget *labelled(GtkWidget *box, const char *title, const char *tip, const char *start)
+{
+    GtkWidget *line = hbox(), *label = gtk_label_new(title), *entry = gtk_entry_new();
+    gtk_label_set_xalign(GTK_LABEL(label), 0);
+    gtk_widget_set_size_request(label, 150, -1);
+    gtk_widget_set_hexpand(entry, TRUE);
+    gtk_editable_set_text(GTK_EDITABLE(entry), start ? start : "");
+    set_tip(entry, tip);
+    add(line, label);
+    add(line, entry);
+    add(box, line);
+    return entry;
+}
+
+/* Ask for one boot target, and wait. NULL if cancelled. */
+static BootItem *ask_boot(const BootItem *start)
+{
+    BootQuestion q = { g_main_loop_new(NULL, FALSE), NULL, NULL, NULL, NULL };
+    GtkWidget *win = gtk_window_new(), *box = vbox(), *buttons = hbox(), *gap = hbox();
+    gtk_window_set_title(GTK_WINDOW(win), start ? "Change a boot choice" : "Add a boot choice");
+    gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(app.boot_window));
+    gtk_window_set_modal(GTK_WINDOW(win), TRUE);
+    gtk_window_set_default_size(GTK_WINDOW(win), 460, -1);
+    gtk_box_set_spacing(GTK_BOX(box), 12);
+    gtk_widget_set_margin_start(box, 18);
+    gtk_widget_set_margin_end(box, 18);
+    gtk_widget_set_margin_top(box, 18);
+    gtk_widget_set_margin_bottom(box, 18);
+    char *cmd = start ? boot_item_command(start) : NULL;
+    q.cmd = labelled(box, "Type this at the Boot prompt", "One letter, such as M for the Monitor, "
+                     "or a disk unit and slice, such as 2.0", cmd);
+    q.name = labelled(box, "Call it", "The name shown in the list", start ? start->name : NULL);
+    q.answer = labelled(box, "Then answer with", "Typed once it starts, for something that asks a "
+                        "question. Fuzix asks bootdev:, where the answer is hda3. Leave it empty "
+                        "for anything that does not ask.", start ? start->answer : NULL);
+    g_free(cmd);
+    g_signal_connect_swapped(q.cmd, "activate", G_CALLBACK(boot_edit_ok), &q);
+    g_signal_connect_swapped(q.name, "activate", G_CALLBACK(boot_edit_ok), &q);
+    g_signal_connect_swapped(q.answer, "activate", G_CALLBACK(boot_edit_ok), &q);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *ok = gtk_button_new_with_label(start ? "Change it" : "Add it");
+    gtk_widget_add_css_class(ok, "suggested-action");
+    g_signal_connect_swapped(cancel, "clicked", G_CALLBACK(gtk_window_close), win);
+    g_signal_connect_swapped(ok, "clicked", G_CALLBACK(boot_edit_ok), &q);
+    gtk_widget_set_hexpand(gap, TRUE);
+    add(buttons, gap);
+    add(buttons, cancel);
+    add(buttons, ok);
+    add(box, buttons);
+    gtk_window_set_child(GTK_WINDOW(win), box);
+    g_signal_connect_swapped(win, "destroy", G_CALLBACK(boot_edit_closed), &q);
+    gtk_window_present(GTK_WINDOW(win));
+    gtk_widget_grab_focus(q.cmd);
+    g_main_loop_run(q.loop);
+    g_main_loop_unref(q.loop);
+    return q.made;
+}
+
+/* Which line of the set-up window is picked, or -1. */
+static int boot_row_picked(void)
+{
+    if (!app.boot_rows)
+        return -1;
+    GtkListBoxRow *row = gtk_list_box_get_selected_row(GTK_LIST_BOX(app.boot_rows));
+    return row ? gtk_list_box_row_get_index(row) : -1;
+}
+
+static void fill_boot_rows(void)
+{
+    if (!app.boot_rows)
+        return;
+    int was = boot_row_picked();
+    GtkWidget *child;
+    while ((child = gtk_widget_get_first_child(app.boot_rows)))
+        gtk_list_box_remove(GTK_LIST_BOX(app.boot_rows), child);
+    for (guint i = 0; i < app.boot_list->len; i++) {
+        const BootItem *b = app.boot_list->pdata[i];
+        char *label = boot_item_label(b);
+        char *text = b->answer ? g_strdup_printf("%s   (then %s)", label, b->answer)
+                               : g_strdup(label);
+        GtkWidget *row = gtk_label_new(text);
+        gtk_label_set_xalign(GTK_LABEL(row), 0);
+        gtk_widget_set_margin_start(row, 8);
+        gtk_widget_set_margin_end(row, 8);
+        gtk_widget_set_margin_top(row, 4);
+        gtk_widget_set_margin_bottom(row, 4);
+        gtk_list_box_append(GTK_LIST_BOX(app.boot_rows), row);
+        g_free(text);
+        g_free(label);
+    }
+    if (app.boot_list->len)
+        gtk_list_box_select_row(GTK_LIST_BOX(app.boot_rows),
+                                gtk_list_box_get_row_at_index(GTK_LIST_BOX(app.boot_rows),
+                                    was >= 0 && was < (int)app.boot_list->len ? was : 0));
+}
+
+static void boot_changed(void)
+{
+    save_boot_list();
+    show_boot_list();
+}
+
+static void boot_add(void)
+{
+    BootItem *b = ask_boot(NULL);
+    if (b) {
+        g_ptr_array_add(app.boot_list, b);
+        boot_changed();
+    }
+}
+
+static void boot_change(void)
+{
+    int at = boot_row_picked();
+    if (at < 0)
+        return;
+    BootItem *b = ask_boot(app.boot_list->pdata[at]);
+    if (b) {
+        boot_item_free(app.boot_list->pdata[at]);
+        app.boot_list->pdata[at] = b;
+        boot_changed();
+    }
+}
+
+static void boot_remove(void)
+{
+    int at = boot_row_picked();
+    if (at < 0)
+        return;
+    char *label = boot_item_label(app.boot_list->pdata[at]);
+    char *text = g_strdup_printf("Take %s out of the list? The machine is not changed.", label);
+    if (confirm("Take it out?", text, NULL, "Take it out")) {
+        g_ptr_array_remove_index(app.boot_list, at);
+        boot_changed();
+    }
+    g_free(text);
+    g_free(label);
+}
+
+/* These widgets go with the window, so update_buttons must stop touching them. */
+static void boot_closed(void)
+{
+    app.boot_window = NULL;
+    app.boot_rows = NULL;
+    app.boot_setup = NULL;
+}
+
+static void show_boot_setup(void)
+{
+    if (app.boot_window) {
+        gtk_window_present(GTK_WINDOW(app.boot_window));
+        return;
+    }
+    GtkWidget *win = gtk_window_new(), *box = vbox(), *buttons = hbox(), *gap = hbox();
+    app.boot_window = win;
+    gtk_window_set_title(GTK_WINDOW(win), "Boot choices");
+    gtk_window_set_transient_for(GTK_WINDOW(win), app.window);
+    gtk_window_set_default_size(GTK_WINDOW(win), 520, 420);
+    gtk_box_set_spacing(GTK_BOX(box), 12);
+    gtk_widget_set_margin_start(box, 18);
+    gtk_widget_set_margin_end(box, 18);
+    gtk_widget_set_margin_top(box, 18);
+    gtk_widget_set_margin_bottom(box, 18);
+
+    GtkWidget *note = gtk_label_new(
+        "What the Boot button can start. Ask the machine fills in the loader's own menu and any "
+        "slice that carries a RomWBW boot record. A Fuzix slice carries none, so add that one by "
+        "hand.");
+    gtk_label_set_xalign(GTK_LABEL(note), 0);
+    gtk_label_set_wrap(GTK_LABEL(note), TRUE);
+    gtk_widget_add_css_class(note, "dim-label");
+    add(box, note);
+
+    app.boot_rows = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(app.boot_rows), GTK_SELECTION_SINGLE);
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), app.boot_rows);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC,
+                                   GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    gtk_widget_add_css_class(scroll, "frame");
+    add(box, scroll);
+
+    add(buttons, button("Add...", NULL, G_CALLBACK(boot_add)));
+    add(buttons, button("Change...", NULL, G_CALLBACK(boot_change)));
+    add(buttons, button("Take out...", NULL, G_CALLBACK(boot_remove)));
+    gtk_widget_set_hexpand(gap, TRUE);
+    add(buttons, gap);
+    app.boot_setup = button("Ask the machine", "Goes to the Boot prompt and reads the loader's "
+                            "menu and the list of slices", G_CALLBACK(boot_look));
+    add(buttons, app.boot_setup);
+    add(box, buttons);
+    gtk_window_set_child(GTK_WINDOW(win), box);
+    g_signal_connect(win, "destroy", G_CALLBACK(boot_closed), NULL);
+    fill_boot_rows();
+    update_buttons();
+    gtk_window_present(GTK_WINDOW(win));
+}
+
+/* --- colours and text size, kept in the [look] part of the settings ------ */
+
 #define TERM_FG "#c8c8c8"
 #define TERM_BG "#000000"
 
@@ -2023,16 +2458,28 @@ static GtkWidget *build_top(void)
     return top;
 }
 
-/* Where the machine is, worked out from its console. */
-static GtkWidget *build_where(void)
+/* Where the machine is, and what to start on it. */
+static GtkWidget *build_loader(void)
 {
-    GtkWidget *row = hbox();
+    GtkWidget *row = hbox(), *gap = hbox();
     app.where_label = gtk_label_new("Not connected");
     gtk_label_set_xalign(GTK_LABEL(app.where_label), 0);
-    gtk_widget_set_hexpand(app.where_label, TRUE);
     set_tip(app.where_label, "What the machine is doing now, worked out from its console");
+    app.boots = GTK_DROP_DOWN(gtk_drop_down_new(NULL, NULL));
+    set_tip(GTK_WIDGET(app.boots), "What the Boot button starts");
+    app.boot_go = button("Boot", "Takes the machine to its Boot prompt and starts the choice on "
+                                 "the left. Everything running on it stops.",
+                         G_CALLBACK(boot_clicked));
+    GtkWidget *setup = button("Set up...", "Add, change or take out boot choices",
+                              G_CALLBACK(show_boot_setup));
+    gtk_widget_set_hexpand(gap, TRUE);
     add(row, gtk_label_new("Machine:"));
     add(row, app.where_label);
+    add(row, gap);
+    add(row, gtk_label_new("Boot to:"));
+    add(row, GTK_WIDGET(app.boots));
+    add(row, app.boot_go);
+    add(row, setup);
     for (GtkWidget *w = gtk_widget_get_first_child(row); w; w = gtk_widget_get_next_sibling(w))
         gtk_widget_set_valign(w, GTK_ALIGN_CENTER);
     return row;
@@ -2400,6 +2847,7 @@ static void save_settings(void)
     g_key_file_set_integer(app.settings, "window", "text",
                            gtk_check_button_get_active(GTK_CHECK_BUTTON(app.convert)));
     g_key_file_set_string(app.settings, "window", "folder", app.folder);
+    save_boot_list();
     if (app.drive_letter)
         g_key_file_set_string(app.settings, "window", "drive", app.drive_letter);
     char *path = settings_path(), *dir = g_path_get_dirname(path);
@@ -2420,6 +2868,7 @@ static gboolean close_window(void)
     g_clear_handle_id(&app.reload_timer, g_source_remove);
     g_clear_handle_id(&app.fit_timer, g_source_remove);
     g_clear_object(&app.watch);
+    g_clear_pointer(&app.boot_list, g_ptr_array_unref);
     g_clear_pointer(&app.where_app, g_free);
     return FALSE;
 }
@@ -2433,6 +2882,8 @@ static void build_window(GtkApplication *gtk)
     GError *no = NULL;
     tips_on = g_key_file_get_boolean(app.settings, "window", "tooltips", &no) || no;
     g_clear_error(&no);
+
+    load_boot_list();
 
     app.look_css = gtk_css_provider_new();
     gtk_style_context_add_provider_for_display(gdk_display_get_default(),
@@ -2449,7 +2900,7 @@ static void build_window(GtkApplication *gtk)
     gtk_widget_set_margin_top(main, 8);
     gtk_widget_set_margin_bottom(main, 8);
     add(main, build_top());
-    add(main, build_where());
+    add(main, build_loader());
     add(upper, build_panes());
     add(upper, build_status());
     app.split = gtk_paned_new(GTK_ORIENTATION_VERTICAL);
@@ -2477,6 +2928,7 @@ static void build_window(GtkApplication *gtk)
     set_folder(folder ? folder : g_get_home_dir());
     g_free(folder);
     find_ports();
+    show_boot_list();
     update_buttons();
 }
 
@@ -2505,6 +2957,7 @@ static void startup(GtkApplication *gtk)
         { "copy", G_CALLBACK(copy_clicked) },    { "delete", G_CALLBACK(delete_clicked) },
         { "rename", G_CALLBACK(rename_clicked) }, { "view", G_CALLBACK(view_clicked) },
         { "newfolder", G_CALLBACK(pc_new_folder) },
+        { "bootsetup", G_CALLBACK(show_boot_setup) },
     };
     for (gsize i = 0; i < G_N_ELEMENTS(actions); i++) {
         GSimpleAction *a = g_simple_action_new(actions[i].name, NULL);
@@ -2521,6 +2974,7 @@ static void startup(GtkApplication *gtk)
     g_menu_append(end, "Quit", "app.quit");
     g_menu_append_section(file, NULL, G_MENU_MODEL(port));
     g_menu_append_section(file, NULL, G_MENU_MODEL(end));
+    g_menu_append(config, "Boot choices...", "app.bootsetup");
     g_menu_append(config, "Colours and text size...", "app.look");
     g_menu_append(help, "About PIPLine", "app.about");
     g_menu_append_submenu(bar, "File", G_MENU_MODEL(file));

@@ -84,6 +84,72 @@ in `need_prompt`, harmless in practice.
 `need_prompt` refuses on every `Where` that is not a CP/M prompt, each with its
 own message. That is the guard that stops CP/M commands going into the Monitor.
 
+### Starting something else
+
+`link_to_boot` picks its route from the current `Where`, because a ROM
+application has no CP/M prompt and so cannot run `REBOOT`:
+
+| Where | Types | Restart |
+|---|---|---|
+| `WHERE_CPM` | `REBOOT /W` (RomWBW tool, ROM disk at 256KB and up) | warm |
+| `WHERE_MONITOR` | `B` | **cold**, so the device list reprints |
+| `WHERE_APP`, Forth | `bye` | warm |
+| `WHERE_APP`, either BASIC | `BYE` | warm |
+
+`link_leave_text` holds that table. Forth's word is lowercase in the dictionary
+and CamelForth compares names byte for byte, so `BYE` in capitals is not found;
+this was checked against the word in the built ROM, not only the source. For
+any other ROM application, and for `WHERE_BOOTDEV`, it fails with a message
+telling the user to reach the Boot prompt by hand rather than guessing a key.
+
+It then waits for the Boot prompt, sending two spaces part way through in case
+the console landed on a video card. `link_boot_help` types `H` and
+`link_boot_slices` types `S`; both return to the Boot prompt by themselves,
+because the loader presets its stack with `prompt` as the return address.
+
+`link_parse_boot_help` only accepts a menu line whose key stands alone, which
+drops `I <u> [<b>]` and `V [<v>]`. `no_button` then withholds the rest that
+must not be automated:
+
+| Key | Why |
+|---|---|
+| `I` | moves the console to another port; the screen goes dead until a reset |
+| `W` | RomWBW Configure writes the settings kept in the clock chip |
+| `X` | the flash updater writes the ROM |
+| `N` | network boot waits for a server that may not be there |
+| `R`, `D`, `S` | print and come straight back; they start nothing |
+
+Slice Inventory reports only slices carrying a RomWBW boot record, and reports
+no useful name unless `SLABEL` has been run. A Fuzix slice has no such record,
+so it cannot be discovered at all. That is why the list of boot targets lives
+in the settings and is editable, rather than being read fresh each time, and
+why a `BootItem` carries an `answer` typed after the boot for Fuzix's
+`bootdev:`.
+
+### The serial pacing constant
+
+The Z180 console has almost no input buffer. `BURST` is 16 bytes with a 2 ms gap
+(`gaps_us`), measured on an 18.432 MHz SC722. 32 bytes at 2 ms loses characters.
+Do not raise it without measuring on real hardware.
+
+### Replacing a file
+
+`XM` refuses a name that already exists, so `link_send` copies to a spare
+`CPMXFER.Tnn` name, renames the old file aside, renames the new one into place,
+then erases the old one. Every step is ordered so that a failure leaves one good
+copy and the error message says where it is. Keep that ordering if you touch it.
+
+### Known CP/M quirks already handled
+
+* ZPM3 has `ERASE` not `ERA`, and `REN` syntax differs. `either_command` tries
+  one, detects the `ERA?` unknown-command reply, then tries the other.
+* CP/M stores files in 128 byte records, so a file that comes back can be up to
+  127 bytes longer than the original.
+* Jobs run in the current user area, whatever the prompt shows.
+* The ROM disk is read only; `drive_is_rom` guards erase and rename.
+* The machine sends the PC character set, VTE wants UTF-8; `terminal_show`
+  converts.
+
 ## Threads
 
 Two, and only two.
@@ -114,8 +180,9 @@ the port.
 ## Settings
 
 `$XDG_CONFIG_HOME/rcbus/pipline.conf`, a GKeyFile with a `window` group (sizes,
-pane positions, last folder, last drive, tooltips) and a `look` group (per area
-fg, bg, size, and the terminal `fit` flag). Written on close by
+pane positions, last folder, last drive, tooltips), a `look` group (per area
+fg, bg, size, and the terminal `fit` flag), and a `boot` group whose `targets`
+is a string list of `command|name|answer`. Written on close by
 `save_settings`. New settings go in the same file, and anything user-visible
 gets a control in the Config window built by `show_look`.
 

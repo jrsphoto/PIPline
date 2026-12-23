@@ -69,6 +69,7 @@ typedef struct {
     GPtrArray *drive_list;              /* PLACE_CPM, what the machine offers */
     guint32 slice;                      /* PLACE_CARD, which slice is showing */
     GPtrArray *card_files;              /* PLACE_CARD, CardFile, for their blocks */
+    GPtrArray *card_paths;              /* PLACE_CARD, what each chooser row means */
 
     GtkColumnView *view;
     GListStore *files;
@@ -3366,6 +3367,9 @@ static void card_opened(Card *c, GError *e, gpointer user)
         Side *p = &app.side[i];
         if (p->kind != PLACE_CARD)
             continue;
+        /* Name the card that is now open, so the chooser does not sit on the
+         * image row after an image has been opened from it. */
+        card_fill_cards(p);
         card_fill_slices(p);
         if (p != s) {
             /* Its listing came off whatever card was open before. Rather than
@@ -3403,12 +3407,22 @@ static void card_use(Side *s, const char *path)
 static const char *card_fill_cards(Side *s)
 {
     GtkStringList *list = gtk_string_list_new(NULL);
-    char **found = card_devices();
-    int at = -1, n = 0;
-    for (char **p = found; p && *p; p++, n++) {
-        gtk_string_list_append(list, *p);
-        if (!g_strcmp0(*p, app.card_path))
-            at = n;
+    /* Each row shows the size beside the card, so anything odd in the list is
+     * plain to see. card_paths is what each row actually means. */
+    g_clear_pointer(&s->card_paths, g_ptr_array_unref);
+    s->card_paths = g_ptr_array_new_with_free_func(g_free);
+    GPtrArray *found = card_devices();
+    int at = -1;
+    for (guint i = 0; i < found->len; i++) {
+        const CardDevice *dev = found->pdata[i];
+        char *size = g_format_size(dev->size);
+        char *label = g_strdup_printf("%s   %s", dev->path, size);
+        gtk_string_list_append(list, label);
+        g_ptr_array_add(s->card_paths, g_strdup(dev->path));
+        if (!g_strcmp0(dev->path, app.card_path))
+            at = (int)i;
+        g_free(label);
+        g_free(size);
     }
     /*
      * The card last used stays in the list whether or not it is in the reader,
@@ -3417,18 +3431,24 @@ static const char *card_fill_cards(Side *s)
      */
     if (app.card_path && at < 0) {
         gtk_string_list_append(list, app.card_path);
-        at = n++;
+        g_ptr_array_add(s->card_paths, g_strdup(app.card_path));
+        at = (int)s->card_paths->len - 1;
     }
+    /* Nothing remembered, but there is a card in the reader: that is the one. */
+    if (at < 0 && s->card_paths->len)
+        at = 0;
     gtk_string_list_append(list, CARD_PICK_IMAGE);
+    g_ptr_array_add(s->card_paths, NULL);       /* the image row names no card */
     s->filling = TRUE;
     gtk_drop_down_set_model(s->cards, G_LIST_MODEL(list));
     gtk_drop_down_set_selected(s->cards, at >= 0 ? (guint)at : GTK_INVALID_LIST_POSITION);
     s->filling = FALSE;
-    g_strfreev(found);
+    gboolean none = found->len == 0;
+    g_ptr_array_unref(found);
     g_object_unref(list);
-    if (at < 0 && !n)
-        say("Put a card in the reader and press Refresh, or choose an image file.");
-    return at >= 0 ? app.card_path : NULL;
+    if (at < 0 && none)
+        say("No card is in the reader. Put one in and press Refresh, or choose an image file.");
+    return at >= 0 ? s->card_paths->pdata[at] : NULL;
 }
 
 static void card_image_picked(GObject *dialog, GAsyncResult *result, gpointer user)
@@ -3447,14 +3467,11 @@ static void card_chosen(GObject *o, GParamSpec *ps, gpointer user)
 {
     Side *s = user;
     (void)o, (void)ps;
-    if (s->filling || app.busy)
+    guint at = gtk_drop_down_get_selected(s->cards);
+    if (s->filling || app.busy || !s->card_paths || at >= s->card_paths->len)
         return;
-    const char *pick = gtk_string_list_get_string(
-        GTK_STRING_LIST(gtk_drop_down_get_model(s->cards)),
-        gtk_drop_down_get_selected(s->cards));
-    if (!pick)
-        return;
-    if (!strcmp(pick, CARD_PICK_IMAGE)) {
+    const char *pick = s->card_paths->pdata[at];
+    if (!pick) {                        /* the image row */
         GtkFileDialog *d = gtk_file_dialog_new();
         gtk_file_dialog_set_title(d, "Open a card image");
         gtk_file_dialog_open(d, app.window, NULL, card_image_picked, s);

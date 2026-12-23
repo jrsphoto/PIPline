@@ -278,6 +278,17 @@ Things worth knowing:
 * `app.card_path` is the card last chosen, open or not. It is saved, so an
   image opened yesterday can be picked again without browsing for it. Being in
   the chooser does not mean it is open; `app.card` says that.
+* **An empty slot of a multi-slot reader is removable too.** John's reader shows
+  three drives, `sdb`, `sdc` and `sdd`, and only the last holds the card; the
+  other two read nought sectors. `card_devices` leaves a drive with no size out
+  for that reason. Before that, the chooser filled with three entries, none
+  matched anything remembered, nothing was selected, and the card looked as
+  though it had not been noticed at all.
+* `s->card_paths` says what each row of the chooser means, because the rows show
+  a size beside the path and are no longer the path itself. The image row holds
+  NULL there.
+* With nothing remembered and a card in the reader, the first card found is
+  selected, so choosing the panel opens it rather than waiting to be told which.
 * A panel saved on a card reopens on its folder, like one saved on a page.
   Asking for the password before the window is even up would be a surprise.
   Choosing the card panel **is** the person asking for the card, so that is

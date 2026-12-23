@@ -111,7 +111,17 @@ void card_fetch_async(Card *c, guint32 slice, const CardFile *f, CardProgress pr
                       CardFetched done, gpointer user);
 void card_cancel(void);
 
-/* What is in the reader now, newest first. Free with g_strfreev. */
-char **card_devices(void);
+/*
+ * What is in a reader now. A multi-slot reader shows every slot as a drive of
+ * its own whether or not it holds a card, so a slot reading zero sectors is
+ * left out: it is empty, not a card.
+ */
+typedef struct {
+    char *path;
+    guint64 size;
+} CardDevice;
+
+void card_device_free(CardDevice *d);
+GPtrArray *card_devices(void);          /* CardDevice, by path */
 
 #endif

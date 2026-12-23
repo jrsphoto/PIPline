@@ -691,32 +691,64 @@ void card_fetch_async(Card *c, guint32 slice, const CardFile *f, CardProgress pr
 
 /* --- what is in the reader ----------------------------------------------- */
 
+void card_device_free(CardDevice *d)
+{
+    g_free(d->path);
+    g_free(d);
+}
+
+static char *sysfs(const char *name, const char *what)
+{
+    char *path = g_build_filename("/sys/block", name, what, NULL);
+    char *body = NULL;
+    if (!g_file_get_contents(path, &body, NULL, NULL))
+        body = NULL;
+    g_free(path);
+    return body ? g_strstrip(body) : NULL;
+}
+
+static int by_path(gconstpointer a, gconstpointer b)
+{
+    const CardDevice *x = *(CardDevice *const *)a, *y = *(CardDevice *const *)b;
+    return g_strcmp0(x->path, y->path);
+}
+
 /*
  * Whole drives that say they are removable. Partitions are left out: RomWBW's
  * slices live inside the card's own partition and card_layout finds it, so the
  * thing to open is the drive itself.
  *
- * Asking the drive, rather than guessing from the name, is what keeps a fixed
- * disk out of the list: all three drives in this PC report 0 here. A reader
- * that wrongly reports 0 would show nothing, which is why the path can also be
- * typed.
+ * Asking the drive, rather than guessing from its name, is what keeps a fixed
+ * disk out of the list: all three drives in this PC report 0 for removable.
+ *
+ * A slot of a multi-slot reader with no card in it is removable as well, and
+ * reads as a drive of nought sectors. Offering those as cards is no use to
+ * anybody, so a drive with no size is left out. A reader that wrongly reports
+ * neither would show nothing, which is why an image file can also be opened.
  */
-char **card_devices(void)
+GPtrArray *card_devices(void)
 {
-    GPtrArray *out = g_ptr_array_new();
+    GPtrArray *out = g_ptr_array_new_with_free_func((GDestroyNotify)card_device_free);
     GDir *d = g_dir_open("/sys/block", 0, NULL);
     for (const char *name; d && (name = g_dir_read_name(d));) {
-        char *flag = g_build_filename("/sys/block", name, "removable", NULL);
-        char *body = NULL;
-        gboolean removable = g_file_get_contents(flag, &body, NULL, NULL) && body &&
-                             g_str_has_prefix(body, "1");
-        g_free(body);
+        char *flag = sysfs(name, "removable");
+        gboolean removable = flag && !strcmp(flag, "1");
         g_free(flag);
-        if (removable)
-            g_ptr_array_add(out, g_strdup_printf("/dev/%s", name));
+        if (!removable)
+            continue;
+        /* Always 512 byte sectors here, whatever the drive's own size is. */
+        char *count = sysfs(name, "size");
+        guint64 sectors = count ? g_ascii_strtoull(count, NULL, 10) : 0;
+        g_free(count);
+        if (!sectors)
+            continue;                   /* an empty slot, not a card */
+        CardDevice *c = g_new0(CardDevice, 1);
+        c->path = g_strdup_printf("/dev/%s", name);
+        c->size = sectors * CARD_SECTOR;
+        g_ptr_array_add(out, c);
     }
     if (d)
         g_dir_close(d);
-    g_ptr_array_add(out, NULL);
-    return (char **)g_ptr_array_free(out, FALSE);
+    g_ptr_array_sort(out, by_path);
+    return out;
 }

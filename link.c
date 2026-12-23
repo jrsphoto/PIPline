@@ -29,6 +29,8 @@ static const int gaps_us[] = { 2000, 4000, 8000 };
 #define TAIL 400
 #define WATCH 600                   /* enough to hold a whole loader message */
 
+#define LINE_QUIET_MS 250
+
 struct Link {
     int fd;
     LinkText on_text;
@@ -203,6 +205,7 @@ Link *link_open(const char *port, LinkText on_text, gpointer user, GError **erro
     l->user = user;
     l->tail = g_string_new(NULL);
     l->watch = g_string_new(NULL);
+    l->pace = LINE_QUIET_MS;
     l->programs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                         (GDestroyNotify)program_free);
     l->stale = TRUE;
@@ -252,7 +255,8 @@ void link_set_refusals(Link *l, const char *const *words)
     l->refusals = words ? g_strdupv((char **)words) : NULL;
 }
 
-void link_set_pace(Link *l, int ms) { l->pace = CLAMP(ms, 0, 5000); }
+/* Nothing set, or nonsense, means the default. Otherwise what was asked for. */
+void link_set_pace(Link *l, int ms) { l->pace = ms > 0 ? CLAMP(ms, 10, 5000) : LINE_QUIET_MS; }
 
 static Program *program_for(Link *l, const char *app)
 {
@@ -1907,7 +1911,6 @@ gboolean link_line_wrong(const char *said, const char *const *extra)
  * quicker; too short and a line arrives while the interpreter is still chewing
  * the last one, and the Z180 has almost no room to hold it.
  */
-#define LINE_QUIET_MS 250
 
 /*
  * Type one line and wait for whatever is listening to deal with it.
@@ -1928,7 +1931,7 @@ static char *type_line(Link *l, const char *line, GError **error)
             last = now();
             if (matches("\\b[Oo]k\\s*$", said->str))
                 break;
-        } else if (now() - last > (l->pace ? l->pace : LINE_QUIET_MS) / 1000.0) {
+        } else if (now() - last > l->pace / 1000.0) {
             break;
         }
     }

@@ -321,6 +321,19 @@ Boot entries are saved as `command|name|answer|leave|monitor`. Settings written
 before the last two fields existed still parse, which is why the field count is
 not checked.
 
+### The Breeze scrollbar warning
+
+`apply_look` opens with a rule giving scrollbar sliders a slightly larger
+minimum. That is not a look: it is working round the Breeze GTK4 theme, whose
+`gtk.css` gives a slider 6px of content, a 5px transparent border each side and
+a -9px margin each side. GTK is asked for -2, clamps it, and warns once per
+scrollbar at startup. Two more pixels of minimum brings the sum to nought.
+
+Measured, not guessed: a fifteen-line GTK4 program with one `GtkScrolledWindow`
+reproduces it under Breeze and not under Adwaita, and the first commit of this
+program produced the same five warnings. Overriding the trough, or the slider's
+margin, does not fix it; only the minimum does.
+
 ## Threads
 
 Two, and only two.

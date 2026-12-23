@@ -3928,6 +3928,14 @@ static GtkWidget *build_terminal(void)
 static void apply_look(void)
 {
     GString *css = g_string_new(NULL);
+    /*
+     * Breeze gives a scrollbar slider 6px of content, a 5px transparent border
+     * each side and a -9px margin each side, which asks GTK for -2 and earns a
+     * warning for every scrollbar on screen. Two more pixels of minimum brings
+     * it to nought. It is their arithmetic, not ours, and GTK draws it the same
+     * either way; this only quiets the complaint.
+     */
+    g_string_append(css, "scrollbar slider { min-width: 8px; min-height: 32px; }\n");
     static const char *const names[] = { "pc-list", "cpm-list" };
     for (int i = 0; i < 2; i++) {
         char *fg = look_string(areas[i].key, "fg"), *bg = look_string(areas[i].key, "bg");

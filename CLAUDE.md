@@ -323,9 +323,8 @@ tick, the terminal log tick and the editor box.
 
 ## What is left
 
-Nothing in flight; the tree is clean and pushed. Editing a CP/M file is done and
-needs John to try it on the machine. From the list John chose from, in the order
-I would take them:
+Nothing in flight; the tree is clean. Editing a CP/M file is done and tested on
+the machine. From the list John chose from, in the order I would take them:
 
 * **Read the CompactFlash card directly.** The card in a PC reader instead of
   3.6 KB a second over serial, as a fourth `PlaceKind` or a source switch on a

@@ -555,7 +555,14 @@ static char *place_name(Side *s)
 /* The copy buttons name where the files would land, so the way is never a guess. */
 static void set_copy_label(GtkWidget *b, Side *from, Side *to, gboolean rightwards)
 {
-    char *where = place_name(to);
+    char *where = place_name(to), *mine = place_name(from);
+    /* Both panels can hold the same sort of thing, two drives with no letter
+     * chosen being the plainest case, and then naming it says nothing. */
+    if (!strcmp(where, mine)) {
+        g_free(where);
+        where = g_strdup(to->which ? "the right list" : "the left list");
+    }
+    g_free(mine);
     char *text = rightwards ? g_strdup_printf("Copy to %s  \xe2\x86\x92", where)
                             : g_strdup_printf("\xe2\x86\x90  Copy to %s", where);
     gtk_button_set_label(GTK_BUTTON(b), text);
@@ -2119,15 +2126,17 @@ static void done_boot_go(Job *j)
         complain(j->error->message);
         return;
     }
+    /* Where it ended up is already on the Machine line, so this says what was
+     * started instead of repeating it. */
+    char *label = boot_item_label(j->boot);
+    char *text = g_strdup_printf("Started %s.", label);
+    say(text);
+    g_free(text);
+    g_free(label);
     /* The drive letters move with the slice, so they are read again. Fuzix and
      * the ROM programs have no CP/M prompt to read them from. */
-    if (app.where == WHERE_CPM) {
+    if (app.where == WHERE_CPM)
         read_drives(cpm_panel(), TRUE);
-    } else {
-        char *text = link_where_text(app.where, app.where_app);
-        say(text);
-        g_free(text);
-    }
 }
 
 static void boot_clicked(void)

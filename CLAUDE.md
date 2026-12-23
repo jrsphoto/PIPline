@@ -108,8 +108,18 @@ own message. That is the guard that stops CP/M commands going into the Monitor.
 
 ### Starting something else
 
-`link_to_boot` picks its route from the current `Where`, because a ROM
-application has no CP/M prompt and so cannot run `REBOOT`:
+`link_to_boot` walks to the Boot prompt, taking one step a turn and looking
+again, up to five times. One step is not enough: a Forth or BASIC started from
+CP/M leaves to a **CP/M prompt**, and only then can `REBOOT` run. `step_out`
+therefore counts either the Boot prompt or a CP/M prompt as progress.
+
+When `link_app` is NULL there is nothing to look the answer up by, which is the
+case for anything the loader did not start. All that is known is the `ok`, so
+`bye` then `BYE` are tried; the wrong one is an unknown word and nothing worse.
+A bare CR goes first, because a cancelled job can leave half a line typed and
+`bye` stuck on the end of it is not a word.
+
+The routes:
 
 | Where | Types | Restart |
 |---|---|---|
@@ -118,7 +128,7 @@ application has no CP/M prompt and so cannot run `REBOOT`:
 | `WHERE_APP`, Forth | `bye` | warm |
 | `WHERE_APP`, either BASIC | `BYE` | warm |
 
-`link_leave_text` holds that table. Forth's word is lowercase in the dictionary
+`link_leave_default` holds that table. Forth's word is lowercase in the dictionary
 and CamelForth compares names byte for byte, so `BYE` in capitals is not found;
 this was checked against the word in the built ROM, not only the source. For
 any other ROM application, and for `WHERE_BOOTDEV`, it fails with a message

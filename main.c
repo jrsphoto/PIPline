@@ -1836,6 +1836,8 @@ static void right_click(GtkGestureClick *g, int n, double x, double y, gpointer 
 /* The menu says what the panel can do, so it is made again when that changes. */
 static void make_menu(Side *s)
 {
+    if (!s->view)
+        return;                         /* the panel is still being built */
     gboolean cpm = s->kind == PLACE_CPM, pc = s->kind == PLACE_PC;
     GMenu *m = g_menu_new(), *top = g_menu_new(), *rest = g_menu_new();
     g_menu_append(top, "Copy", "app.copy");
@@ -4316,6 +4318,13 @@ static gboolean close_window(void)
     g_clear_handle_id(&app.fit_timer, g_source_remove);
     g_clear_handle_id(&app.hand_over, g_source_remove);
     g_clear_object(&app.side[0].watch);
+    /* A popover is parented to its list, and GTK wants it taken off before the
+     * list goes, or it complains about children left behind. */
+    for (int i = 0; i < 2; i++)
+        if (app.side[i].menu) {
+            gtk_widget_unparent(app.side[i].menu);
+            app.side[i].menu = NULL;
+        }
     g_clear_pointer(&app.boot_list, g_ptr_array_unref);
     g_clear_pointer(&app.past, g_ptr_array_unref);
     g_clear_pointer(&app.side[0].url, g_free);

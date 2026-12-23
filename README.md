@@ -184,9 +184,14 @@ You can see each CP/M command in the terminal as PIPLine types it.
     All of those ask RomWBW to restart, so the Boot prompt comes back on its
     own. The Monitor's `B` is a cold start, so the whole list of cards prints
     again on the way, and that takes longer.
-  * Anything else, Fuzix included, it cannot leave on its own, and it says so
-    instead of guessing. Get the machine to its Boot prompt yourself and press
-    **Boot** again.
+  * Something the loader did not start, such as DX-Forth run from a drive,
+    has no name to look the answer up by. All PIPLine can see is the `ok` it
+    waits at, so it tries `bye` and then `BYE`, which is how every Forth and
+    BASIC leaves. The wrong one is only an unknown word.
+  * It can take more than one step. A Forth started from CP/M leaves to a CP/M
+    prompt, not to the loader, so PIPLine looks at where it ended up and
+    carries on from there rather than assuming one step was enough.
+  * Fuzix it cannot leave, and it says so instead of guessing. Press reset.
 * **Set up...**, also in **Config > Boot choices**, is the list behind that
   button. **Ask the machine** goes to the Boot prompt and reads the loader's own
   menu, plus every slice that carries a RomWBW boot record, and adds anything

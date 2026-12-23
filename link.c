@@ -1595,58 +1595,116 @@ static char *boot_command(Link *l, const char *text, double quiet, GError **erro
  * the console back, which is what the "Move console here" button sends. They do
  * no harm when the console is already here: the loader skips leading spaces.
  */
-gboolean link_to_boot(Link *l, GError **error)
+/*
+ * Type something meant to get out of where we are, and wait to see where that
+ * left us. TRUE for the Boot prompt or a CP/M prompt, since either is progress:
+ * a Forth run from CP/M comes back to CP/M, not to the loader.
+ */
+static gboolean step_out(Link *l, const char *text, double seconds, GError **error)
 {
-    read_text(l, NULL);
-    if (link_where(l) == WHERE_AWAY && !take_console(l, error))
-        return FALSE;
-    Where w = link_where(l);
-    if (w == WHERE_BOOT)
-        return TRUE;
-
-    char *text = NULL;
-    if (w == WHERE_MONITOR || w == WHERE_APP) {
-        /* A ROM program has no CP/M prompt, so REBOOT cannot be run from it. */
-        const char *leave = leave_text(l, l->app);
-        if (!leave) {
-            FAIL(error, "PIPLine does not know how to leave %s. Get the machine to its Boot "
-                        "prompt in the terminal, then press Boot again.",
-                 l->app ? l->app : "the program that is running");
-            return FALSE;
-        }
-        text = g_strdup(leave);
-    } else if (w == WHERE_CPM || w == WHERE_UNKNOWN) {
-        if (!l->rom ? !find_drives(l, error) : !need_prompt(l, error))
-            return FALSE;
-        text = g_strdup_printf("%c:REBOOT /W", l->rom);
-    } else if (w == WHERE_BOOTDEV) {
-        FAIL(error, "Fuzix is starting and is waiting for an answer. Press reset on the machine "
-                    "to get the Boot prompt back.");
-        return FALSE;
-    } else {
-        FAIL(error, "A program is running on the machine. Finish it, or clear the line you "
-                    "started, then press Boot again.");
-        return FALSE;
-    }
     enter(l, text);
-    g_free(text);
     l->stale = TRUE;
-    double end = now() + 30;
+    double end = now() + seconds;
     gboolean asked = FALSE;
     while (carry_on(l, error)) {
         read_text(l, NULL);
-        if (link_where(l) == WHERE_BOOT)
+        Where w = link_where(l);
+        if (w == WHERE_BOOT || w == WHERE_CPM)
             return TRUE;
-        if (!asked && now() > end - 20) {
+        /* A cold start can hand the console to a video card on the way. */
+        if (!asked && now() > end - seconds / 3) {
             link_write(l, "  ", 2);
             asked = TRUE;
         }
-        if (now() > end) {
-            FAIL(error, "The machine did not reach the Boot prompt. If its console is on the "
-                        "video screen, press Move console here, then try again.");
+        if (now() > end)
+            return FALSE;
+    }
+    return FALSE;
+}
+
+/*
+ * Walk to the Boot prompt, one step a turn.
+ *
+ * It can take more than one. A Forth or a BASIC started from CP/M leaves to a
+ * CP/M prompt, and only then can REBOOT run, so where we ended up is looked at
+ * again rather than assumed.
+ */
+gboolean link_to_boot(Link *l, GError **error)
+{
+    for (int step = 0; step < 5; step++) {
+        read_text(l, NULL);
+        Where w = link_where(l);
+        switch (w) {
+        case WHERE_BOOT:
+            return TRUE;
+        case WHERE_AWAY:
+            if (!take_console(l, error))
+                return FALSE;
+            continue;
+        case WHERE_BOOTDEV:
+            FAIL(error, "Fuzix is starting and is waiting for an answer. Press reset on the "
+                        "machine to get the Boot prompt back.");
+            return FALSE;
+        case WHERE_BUSY:
+            FAIL(error, "A program is running on the machine. Finish it, or clear the line you "
+                        "started, then press Boot again.");
+            return FALSE;
+        case WHERE_CPM:
+        case WHERE_UNKNOWN: {
+            if (!l->rom ? !find_drives(l, error) : !need_prompt(l, error))
+                return FALSE;
+            char *text = g_strdup_printf("%c:REBOOT /W", l->rom);
+            gboolean ok = step_out(l, text, 30, error);
+            g_free(text);
+            if (!ok) {
+                if (!*error)
+                    FAIL(error, "REBOOT did not bring the Boot prompt back. If the console is "
+                                "on the video screen, press Move console here and try again.");
+                return FALSE;
+            }
+            continue;
+        }
+        default:
+            break;                      /* the Monitor, or a ROM program */
+        }
+
+        const char *leave = leave_text(l, l->app);
+        if (leave) {
+            if (!step_out(l, leave, 30, error)) {
+                if (!*error)
+                    FAIL(error, "Typing %s did not get out of %s.", leave,
+                         l->app ? l->app : "it");
+                return FALSE;
+            }
+            continue;
+        }
+        /*
+         * Nothing to look the answer up by, which happens for anything the
+         * loader did not start: DX-Forth run from a CP/M drive, say. All that
+         * is known is that it waits at an ok, so it is a Forth or a BASIC, and
+         * every one of those leaves with bye or BYE. The wrong one is only an
+         * unknown word, which earns a complaint and nothing worse, so both can
+         * be tried.
+         */
+        /* A cancelled job can leave half a line typed, and bye stuck on the end
+         * of it is not a word. An empty line costs one more ok and clears it. */
+        write_byte(l, '\r');
+        double quiet = now() + 0.6;
+        while (now() < quiet && !l->dead)
+            read_text(l, NULL);
+        gboolean moved = step_out(l, "bye", 8, NULL);
+        if (!moved && carry_on(l, error))
+            moved = step_out(l, "BYE", 8, NULL);
+        if (!carry_on(l, error))
+            return FALSE;
+        if (!moved) {
+            FAIL(error, "PIPLine could not get out of what is running. Typing bye and BYE did "
+                        "nothing. Bring the machine to its Boot prompt yourself, then press "
+                        "Boot again.");
             return FALSE;
         }
     }
+    FAIL(error, "The machine did not reach the Boot prompt. Look at the terminal.");
     return FALSE;
 }
 

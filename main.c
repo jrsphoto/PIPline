@@ -3299,12 +3299,12 @@ static void card_listed(GPtrArray *files, guint junk, GError *e, gpointer user)
         g_object_unref(r);
     }
     /*
-     * An unused slice is not an empty directory, it is whatever was on the card
-     * before. Saying so is better than showing nothing and leaving the person
-     * wondering which of the two it is.
+     * A slice that was never used is not an empty directory, it is whatever was
+     * on the card before. Saying so is better than showing nothing and leaving
+     * the person to wonder which of the two it is.
      */
     char *text;
-    if (!files->len && junk > 16)
+    if (!card_dir_is_cpm(card_dir_size(card_get_layout(app.card)), junk))
         text = g_strdup_printf("Slice %u has no CP/M directory. It has probably never been "
                                "used: CLRDIR on the machine would make it ready.", s->slice);
     else

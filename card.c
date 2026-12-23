@@ -168,6 +168,11 @@ static void place_blocks(CardFile *f, const guint8 *e, int extent)
     }
 }
 
+gboolean card_dir_is_cpm(gsize n, guint junk)
+{
+    return (gsize)junk * 8 <= n / ENTRY;
+}
+
 GPtrArray *card_parse_dir(const guint8 *dir, gsize n, guint *junk)
 {
     GPtrArray *out = g_ptr_array_new_with_free_func((GDestroyNotify)card_file_free);
@@ -216,6 +221,14 @@ GPtrArray *card_parse_dir(const guint8 *dir, gsize n, guint *junk)
         g_ptr_array_add(out, f);
         g_hash_table_insert(seen, key, f);      /* takes the key */
     }
+    /*
+     * Random bytes pass the test for one entry about once in four hundred, so
+     * an unformatted slice of 1024 entries throws up two or three names that
+     * look like files and are not. Whether these bytes are a directory is a
+     * question about the whole of it, not about one entry at a time.
+     */
+    if (!card_dir_is_cpm(n, bad))
+        g_ptr_array_set_size(out, 0);
     g_hash_table_unref(seen);
     if (junk)
         *junk = bad;

@@ -179,16 +179,41 @@ static void test_long(void)
     g_ptr_array_unref(files);
 }
 
-/* A slice that was never formatted is random bytes, not an empty directory. */
+/*
+ * A slice that was never used holds whatever was on the card before, not an
+ * empty directory. Enough random bytes pass for an entry that a few nonsense
+ * names used to reach the listing, so nothing at all must come back.
+ */
 static void test_unformatted(void)
 {
-    guint8 d[32 * 64];
-    for (gsize i = 0; i < sizeof d; i++)
-        d[i] = (guint8)(i * 37 + 11);   /* anything but a directory */
+    guint8 d[32 * 1024];
+    guint32 seed = 1;
+    for (gsize i = 0; i < sizeof d; i++) {
+        seed = seed * 1103515245 + 12345;
+        d[i] = (guint8)(seed >> 16);
+    }
     guint junk = 0;
     GPtrArray *files = card_parse_dir(d, sizeof d, &junk);
-    g_assert_cmpuint(junk, >, 32);      /* most of it unreadable */
-    g_assert_cmpuint(files->len, <, 4); /* and almost nothing taken for a file */
+    g_assert_cmpuint(junk, >, 900);             /* nearly all of it unreadable */
+    g_assert_false(card_dir_is_cpm(sizeof d, junk));
+    g_assert_cmpuint(files->len, ==, 0);        /* and not one name gets through */
+    g_ptr_array_unref(files);
+
+    /* An empty slice really is empty: all free, and still a CP/M directory. */
+    memset(d, 0xE5, sizeof d);
+    files = card_parse_dir(d, sizeof d, &junk);
+    g_assert_cmpuint(junk, ==, 0);
+    g_assert_true(card_dir_is_cpm(sizeof d, junk));
+    g_assert_cmpuint(files->len, ==, 0);
+    g_ptr_array_unref(files);
+
+    /* A directory with a little damage is still a directory. */
+    memset(d, 0xE5, sizeof d);
+    for (int i = 0; i < 8; i++)
+        memset(d + i * 32, 0x7f, 32);
+    files = card_parse_dir(d, sizeof d, &junk);
+    g_assert_cmpuint(junk, ==, 8);
+    g_assert_true(card_dir_is_cpm(sizeof d, junk));
     g_ptr_array_unref(files);
 }
 

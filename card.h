@@ -68,10 +68,25 @@ guint64 card_dir_at(const CardLayout *l, guint32 slice);
 gsize card_dir_size(const CardLayout *l);
 
 /*
+ * Whether bytes read off a slice are a CP/M directory at all, given how many
+ * entries in them were unreadable. `n` is the size in bytes of the directory.
+ *
+ * A slice that was never formatted holds whatever was on the card before, and
+ * enough of that passes for a directory entry to put a few nonsense names in a
+ * listing. Measured on a real card: the six slices in use have no unreadable
+ * entries at all, and the fifty-eight never formatted have over a thousand each
+ * out of 1024. An eighth sits nowhere near either, and leaves room for a real
+ * directory with a little damage in it.
+ */
+gboolean card_dir_is_cpm(gsize n, guint junk);
+
+/*
  * Turns a directory into a list of CardFile. `junk`, when given, is set to the
- * number of entries that were neither a file, free space, nor a label. A slice
- * that was never formatted is full of them, which is how the window knows to
- * say so rather than show nonsense.
+ * number of entries that were neither a file, free space, nor a label.
+ *
+ * When those bytes are not a directory at all the list comes back empty, rather
+ * than holding the handful of entries random data threw up. Ask
+ * card_dir_is_cpm to tell that from a slice that is merely empty.
  */
 GPtrArray *card_parse_dir(const guint8 *dir, gsize n, guint *junk);
 

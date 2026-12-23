@@ -214,6 +214,18 @@ CP/M's 128 record extents, and `place_blocks` puts an entry's blocks at
 `(extent & ~1) / 2 * 8`. Get that wrong and a long file comes back with its
 halves swapped, which is what `/long-file` in `tests/test_card.c` pins down.
 
+### An unused slice is not an empty one
+
+A slice that was never used holds whatever was on the card before. Random bytes
+pass the test for one directory entry about once in four hundred, so a slice of
+1024 entries threw two or three nonsense names into the listing until
+`card_dir_is_cpm` decided the question for the directory as a whole.
+
+Measured on the real card, the two cases are nowhere near each other: the six
+slices in use have **no** unreadable entries at all, and all fifty-eight never
+formatted have over a thousand each out of 1024. The rule is an eighth, which
+sits far from both and still allows a real directory with a little damage.
+
 ### Whole records
 
 A fetched file is `records * 128` bytes. CP/M stores no byte length, so the

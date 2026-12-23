@@ -1,8 +1,10 @@
 /pipline
+/pipline-card
 /resources.c
 *.o
 /tests/test_link
 /tests/test_web
 /tests/test_arc
+/tests/test_card
 .nfs*
 /PIPLine_icon.jpg

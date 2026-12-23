@@ -82,9 +82,12 @@ in seconds after being missed by every other check.
 | `link.c`, `link.h` | The serial port, CP/M commands, XMODEM. Knows nothing about GTK |
 | `web.c`, `web.h` | Reading a web page listing, fetching a file. Knows nothing about GTK or the port |
 | `arc.c`, `arc.h` | Opening an archive into a folder. Knows nothing about GTK, the port or the network |
+| `card.c`, `card.h` | Reading a CompactFlash card in a PC reader. Knows nothing about GTK, the port, the network or an archive |
+| `pipline-card.c` | The only part that runs as root. Reads bytes off one card and nothing else |
 | `tests/test_link.c` | Pure parts of `link.c`. Needs no machine |
 | `tests/test_web.c` | Pure parts of `web.c`. Needs no network |
 | `tests/test_arc.c` | Pure parts of `arc.c`. Needs no archive |
+| `tests/test_card.c` | Pure parts of `card.c`. Needs no card |
 | `MACHINE.md` | What the machine does and how that was established. Read before touching `link.c` |
 
 John has the machine on the bench and tests against real hardware. When a
@@ -181,6 +184,76 @@ Rules that matter:
   were kept so colours saved before the panels became symmetric survive.
 * A panel saved on a web page reopens on its folder instead. Fetching a page
   before the window is even up would surprise the user.
+
+## Reading the CompactFlash card
+
+The card in a PC reader instead of 3.6 KB a second over the serial port.
+**Read only, and it is to stay that way until John says otherwise.** Nothing in
+`card.c` or `pipline-card.c` opens anything for writing.
+
+### The layout is not guessed
+
+`EXT_SLICE` in RomWBW's `Source/HBIOS/hbios.asm` decides it, and `card_layout`
+follows it step by step:
+
+| | hd512 | hd1k |
+|---|---|---|
+| Recognised by | no partition table, or none of type `2E` | a partition of type `2E` |
+| Slices start at | the front of the card | that partition |
+| Sectors per slice | `SPS_HD512` `$4100`, 8.125 MB | `SPS_HD1K` `$4000`, 8 MB |
+| Reserved per slice | 16 tracks, 128 KB | 2 tracks, 16 KB |
+| Directory entries | 512 | 1024 |
+
+Measured on `CF-backups/CF-2026-12-15-before-update.img`, which is hd1k: the
+directories sit exactly 8 MB apart with 16 KB of reserved space ahead of each,
+and slice 6 lands at 48 MB, which is where `write-update.sh` puts WordStar.
+
+Both layouts hold more than 255 blocks in a slice, so block numbers are always
+two bytes and an entry holds eight of them. One entry therefore covers two of
+CP/M's 128 record extents, and `place_blocks` puts an entry's blocks at
+`(extent & ~1) / 2 * 8`. Get that wrong and a long file comes back with its
+halves swapped, which is what `/long-file` in `tests/test_card.c` pins down.
+
+### Whole records
+
+A fetched file is `records * 128` bytes. CP/M stores no byte length, so the
+padding in the last record cannot be told from data. cpmtools trims trailing
+zeros and hands back a slightly shorter file; PIPLine does not, because `XM`
+over the serial port does not either, and the same file copied the two ways has
+to come out the same.
+
+### Checked against cpmtools
+
+His RomWBW checkout has cpmtools built at `RomWBW/Tools/Linux/`. Eleven files
+across four slices and three user areas come out byte for byte identical to
+`cpmcp -f wbw_hd1k`, including a 62 KB file spanning four extents. The only
+differences are the trailing zeros above. Do this again after touching the
+directory code; it is the check that matters.
+
+### Root, and how little of it there is
+
+Reading `/dev/sdX` needs root and John's account is not in the `disk` group.
+Of the four ways offered, he chose being asked for the password, so:
+
+* `card.c` starts `pipline-card` through `pkexec`. The desktop asks once, and
+  the reader then answers reads down a pipe for the rest of the session.
+* `pipline-card` is the **only** part of PIPLine that ever runs as root. It
+  links against libc alone, so GTK, VTE, libsoup and libarchive are never
+  mapped into a root process. It opens one path, read only, refuses anything
+  that is not a block device, and can do nothing but hand back bytes. Keep it
+  that way.
+* A plain file is an image of a card and goes nowhere near root. That is also
+  how all of this is tested.
+
+`card_devices` asks each drive in `/sys/block` whether it is removable rather
+than guessing from its name, which is what keeps this PC's three fixed drives
+out of the list.
+
+### Threads
+
+Not the serial worker, which would stall the port, and not the main thread,
+which would freeze the window while the password box is up. `card.c` uses a
+`GTask` thread and calls back in the main loop, the same as `arc.c`.
 
 ## Editing a CP/M file
 
@@ -326,14 +399,11 @@ tick, the terminal log tick and the editor box.
 Nothing in flight; the tree is clean. Editing a CP/M file is done and tested on
 the machine. From the list John chose from, in the order I would take them:
 
-* **Read the CompactFlash card directly.** The card in a PC reader instead of
-  3.6 KB a second over serial, as a fourth `PlaceKind` or a source switch on a
-  panel. The biggest single win and the most work, with real risk to the card,
-  so read-only first. The geometry needs no guessing: RomWBW's own
-  `Source/Images/diskdefs` carries `wbw_hd512_0` upwards, one per slice, at 1040
-  tracks of 16 sectors of 512 bytes with 16 boot tracks, which is the offset
-  arithmetic already done. `cpmtools` itself is not installed on this box, so
-  the choice is installing it or reading the directory in PIPLine.
+* **Finish the CompactFlash card.** `card.c` reads one, and is checked against
+  cpmtools, but nothing in the window uses it yet. What is left is a fourth
+  `PlaceKind` with a slice chooser where the CP/M panel has a drive chooser,
+  and copying to the PC. Writing to the card is a separate decision and has not
+  been taken.
 * **Saved commands.** The command box has history but no pinned list. Would
   make `J:FORTH` one click.
 * **Fuzix files.** Booting to it works, `bootdev:` answer and all. Listing and

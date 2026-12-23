@@ -5,7 +5,8 @@
 A Linux program that copies files to and from a CP/M machine running
 [RomWBW](https://github.com/wwarthen/RomWBW), over the serial console. Two file
 panels sit above the machine's console, and each one shows whatever you point
-it at: a folder on this PC, a web page listing, or a drive on the machine.
+it at: a folder on this PC, a web page listing, a drive on the machine, or a
+CompactFlash card in a PC reader.
 
 Nothing has to be installed on the CP/M machine. PIPLine uses the tools that are
 already on the RomWBW ROM disk.
@@ -48,16 +49,17 @@ group (Arch) or the `dialout` group (Debian, Ubuntu).
 ## Use it
 
 Each panel has a **Showing** chooser at the left of its bar, and the rest of the
-bar follows it: an address box, up one and Browse for a folder or a page, or the
-drive list and Refresh for the machine. The columns follow too, since a drive
-has notes and an exact byte count while a folder has a date and a rounded size.
+bar follows it: an address box, up one and Browse for a folder or a page, the
+drive list and Refresh for the machine, or the card and slice choosers for a
+card in a reader. The columns follow too, since a drive and a card have notes
+and an exact byte count while a folder has a date and a rounded size.
 
 The two copy buttons go left to right and right to left, and each one says where
 the files would land, so the direction is never a guess. Every useful pairing
-works: a folder or a page onto a drive, a drive into a folder, a page into a
-folder, and a folder into a folder. Nothing can be put onto a web page, and a
-drive to a drive is not written, since it would mean bringing every file over
-and sending it straight back.
+works: a folder, a page or a card onto a drive, a drive or a card into a folder,
+a page into a folder, and a folder into a folder. Nothing can be put onto a web
+page or onto a card, and a drive to a drive is not written, since it would mean
+bringing every file over and sending it straight back.
 
 1. Get the machine to a CP/M prompt in the terminal. If the console is on a
    video card, go to the RomWBW `Boot` prompt and press **Move console here**.
@@ -173,6 +175,38 @@ You can see each CP/M command in the terminal as PIPLine types it.
   thrown away when you close the window, so Edit stays off for a page.
 * **View** shows a text file in a window, or a hex dump for a program. A CP/M
   file is read over the serial port to do this, but it is not saved on the PC.
+
+### A CompactFlash card in a reader
+
+Set a panel to **A card in a reader** and it shows the same slices the machine
+boots, read straight off the card. A listing that takes seconds over the serial
+port comes back at once, and so does a copy.
+
+* Reading a card needs permission, so the desktop asks for your password the
+  first time. That is a small program, `pipline-card`, which is the only part of
+  PIPLine that ever runs as root. It opens the one card, read only, and can do
+  nothing else. One password covers the rest of the session.
+* **Reading only.** Nothing can be written to a card, and no part of PIPLine
+  opens one for writing. Delete, Rename, New folder and Edit are all switched
+  off for a card panel.
+* The card chooser lists whatever is in a reader, and **An image file...** opens
+  a dump of a card instead, which needs no password at all. The card you used
+  last stays in the list, so an image can be picked again without hunting for
+  it. **Refresh** looks for a card again after you put one in.
+* The slice chooser holds every slice the card has room for. These are the same
+  slices the machine letters as drives when it boots. A slice that was never
+  used has no CP/M directory, and PIPLine says so rather than showing nothing.
+* The Notes column shows the user area, which the serial port cannot see at all:
+  a job over the port runs in whichever user area the machine happens to be in.
+  A file copied out of user 3 is named `u3-NAME` on this PC, because two user
+  areas can hold the same name and one folder cannot.
+* Files come off the card in whole 128-byte blocks, the same as over the serial
+  port, so the same file fetched either way is identical. `cpmtools` trims the
+  padding off the last block and so gives a slightly shorter file.
+* PIPLine works out the card layout itself, from the same rules RomWBW's loader
+  uses, so there is nothing to set. A card with a type `2E` partition is the
+  newer hd1k with 8 MB slices; one without is the older hd512 with 8.125 MB
+  slices counted from the front of the card.
 * CP/M stores files in 128-byte blocks, so a program that comes back can be up
   to 127 bytes longer than the original.
 * It works in the user area that the prompt is in, normally 0.
@@ -283,6 +317,8 @@ find out what can be started. All of those are RomWBW's own tools.
 | `link.c` | CP/M commands and XMODEM |
 | `web.c` | Reading a web page listing, and fetching a file |
 | `arc.c` | Opening an archive into a folder |
+| `card.c` | Reading a CompactFlash card in a PC reader |
+| `pipline-card.c` | The small program that reads the card as root, and does nothing else |
 | `tests/` | Checks that need no machine and no network: `make check` |
 
 ## Credits

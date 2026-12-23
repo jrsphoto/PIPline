@@ -255,6 +255,41 @@ Not the serial worker, which would stall the port, and not the main thread,
 which would freeze the window while the password box is up. `card.c` uses a
 `GTask` thread and calls back in the main loop, the same as `arc.c`.
 
+A `Card` holds a mutex around every read. The pipe carries a request and then
+its answer, so two threads using it at once would read each other's bytes. The
+window runs one card job at a time anyway, but the lock means that staying true
+is not something the window has to remember.
+
+### In the window
+
+`PLACE_CARD` is the fourth panel kind and behaves like `PLACE_WEB`: read only,
+and the actions that need the bytes fetch into the temporary folder first and
+then do the ordinary thing. That is why `then_copy`, `then_land`, `then_view`,
+`then_type` and `then_unpack` lost their `web_` prefixes. `needs_fetch` names
+the two kinds and `bring_chosen_to` picks between the two fetches, so every
+caller stopped caring which source it is.
+
+Things worth knowing:
+
+* There is **one** `Card` for the whole program, in `app.card`, because there is
+  one reader and opening it twice would ask for the password twice. A panel
+  holds only its slice. Opening a different card empties the other panel's list
+  rather than reading two slices at once.
+* `app.card_path` is the card last chosen, open or not. It is saved, so an
+  image opened yesterday can be picked again without browsing for it. Being in
+  the chooser does not mean it is open; `app.card` says that.
+* A panel saved on a card reopens on its folder, like one saved on a page.
+  Asking for the password before the window is even up would be a surprise.
+  Choosing the card panel **is** the person asking for the card, so that is
+  where the password box belongs, and Refresh opens the chosen card when none
+  is open.
+* The user area goes in the Notes column, because a card is the only place it
+  can be seen: a job over the serial port runs in whatever user area the machine
+  is in and `STAT` never says which. A copy out of user 3 is named `u3-NAME` on
+  this PC, since two user areas can hold the same name and one folder cannot.
+* Edit stays off for a card. It would mean writing back, and writing is a
+  separate decision that has not been taken.
+
 ## Editing a CP/M file
 
 An `Edit` is one window and one copy. The copy goes in a folder of its own
@@ -399,11 +434,10 @@ tick, the terminal log tick and the editor box.
 Nothing in flight; the tree is clean. Editing a CP/M file is done and tested on
 the machine. From the list John chose from, in the order I would take them:
 
-* **Finish the CompactFlash card.** `card.c` reads one, and is checked against
-  cpmtools, but nothing in the window uses it yet. What is left is a fourth
-  `PlaceKind` with a slice chooser where the CP/M panel has a drive chooser,
-  and copying to the PC. Writing to the card is a separate decision and has not
-  been taken.
+* **Writing to the card.** Reading is done and wired up. Writing is a separate
+  decision and has not been taken: it would mean a second, writing helper, or
+  the same one opened read write, and it can destroy a slice in a way the
+  serial port cannot. Do not start it without asking.
 * **Saved commands.** The command box has history but no pinned list. Would
   make `J:FORTH` one click.
 * **Fuzix files.** Booting to it works, `bootdev:` answer and all. Listing and

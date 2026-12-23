@@ -10,6 +10,7 @@
 #include "link.h"
 #include "web.h"
 #include "arc.h"
+#include "card.h"
 
 #include <errno.h>
 #include <glib/gstdio.h>
@@ -31,6 +32,7 @@ struct _Row {
     char *name, *path, *notes;
     gint64 size, time;
     gboolean folder, read_only;
+    int user;                           /* the CP/M user area. A card row only */
 };
 G_DEFINE_FINAL_TYPE(Row, row, G_TYPE_OBJECT)
 
@@ -54,7 +56,7 @@ typedef enum { COL_NAME, COL_SIZE, COL_BYTES, COL_DATE, COL_NOTES } Column;
  * do the columns, because a CP/M drive has notes and no date while a folder has
  * a date and no notes.
  */
-typedef enum { PLACE_PC, PLACE_WEB, PLACE_CPM } PlaceKind;
+typedef enum { PLACE_PC, PLACE_WEB, PLACE_CPM, PLACE_CARD } PlaceKind;
 
 typedef struct {
     int which;                          /* 0 left, 1 right. Only for the settings keys */
@@ -65,6 +67,8 @@ typedef struct {
     char *url;                          /* PLACE_WEB */
     char *drive_letter;                 /* PLACE_CPM, the letter last chosen */
     GPtrArray *drive_list;              /* PLACE_CPM, what the machine offers */
+    guint32 slice;                      /* PLACE_CARD, which slice is showing */
+    GPtrArray *card_files;              /* PLACE_CARD, CardFile, for their blocks */
 
     GtkColumnView *view;
     GListStore *files;
@@ -74,6 +78,8 @@ typedef struct {
     GtkWidget *path;                    /* the folder and page row */
     GtkDropDown *drives;                /* the CP/M row */
     GtkWidget *refresh;
+    GtkDropDown *cards, *slice_pick;    /* the card row */
+    GtkWidget *card_refresh;
     GtkDropDown *kind_pick;             /* what this panel is showing */
     GtkWidget *box;                     /* the whole panel: header row and list */
     GtkWidget *up, *browse_b;
@@ -139,6 +145,8 @@ static struct {
     GtkWidget *panes, *split, *term_area, *term, *term_size;
     char **port_names;
     char *temp;                         /* where fetched copies go for this session */
+    Card *card;                         /* the open card, shared by both panels */
+    char *card_path;                    /* what it was opened from */
     GPtrArray *edits;                   /* Edit, one per Editing window on screen */
     GKeyFile *settings;
     Worker *worker;
@@ -392,11 +400,12 @@ static void edits_sensitive(gboolean on);
 static void unpack_row(Side *s, Row *r);
 static void send_rules(void);
 static void unpack_clicked(void);
-static void web_busy(gboolean on, const char *message);
+static void set_busy(gboolean on, const char *message);
 static void show_place(Side *s, PlaceKind want);
 static const char *temp_folder(void);
 static gboolean confirm(const char *title, const char *text, GPtrArray *names, const char *yes);
 static gboolean can_copy(Side *from, Side *to);
+static gboolean needs_fetch(Side *s);
 static void save_sides(void);
 static void load_sides(void);
 
@@ -409,8 +418,8 @@ static Side *here(void) { return &app.side[app.active]; }
 
 /*
  * Show the header row and the columns that suit what this panel holds. A drive
- * has notes and an exact byte count; a folder has a date and a rounded size; a
- * web page has neither, because the page does not say.
+ * and a card have notes and an exact byte count; a folder has a date and a
+ * rounded size; a web page has neither, because the page does not say.
  */
 static void make_menu(Side *s);
 
@@ -418,12 +427,15 @@ static void place_shown(Side *s)
 {
     if (!s->bars)
         return;                         /* the panel is still being built */
-    gboolean cpm = s->kind == PLACE_CPM;
-    gtk_stack_set_visible_child_name(GTK_STACK(s->bars), cpm ? "drive" : "files");
+    gboolean cpm = s->kind == PLACE_CPM, card = s->kind == PLACE_CARD;
+    gtk_stack_set_visible_child_name(GTK_STACK(s->bars),
+                                     cpm ? "drive" : card ? "card" : "files");
+    /* A card holds CP/M files, so it shows what a drive shows: exact bytes, and
+     * notes, which is also where its user area goes. */
     gtk_column_view_column_set_visible(s->c_size, s->kind == PLACE_PC);
-    gtk_column_view_column_set_visible(s->c_bytes, cpm);
+    gtk_column_view_column_set_visible(s->c_bytes, cpm || card);
     gtk_column_view_column_set_visible(s->c_date, s->kind == PLACE_PC);
-    gtk_column_view_column_set_visible(s->c_notes, cpm);
+    gtk_column_view_column_set_visible(s->c_notes, cpm || card);
     /* Setting this fires its own signal, which would send us round again. */
     s->filling = TRUE;
     gtk_drop_down_set_selected(s->kind_pick, s->kind);
@@ -552,6 +564,8 @@ static char *place_name(Side *s)
     }
     if (s->kind == PLACE_WEB)
         return g_strdup("the page");
+    if (s->kind == PLACE_CARD)
+        return app.card ? g_strdup_printf("slice %u", s->slice) : g_strdup("the card");
     char *base = s->folder ? g_path_get_basename(s->folder) : NULL;
     return base && *base ? base : (g_free(base), g_strdup("this PC"));
 }
@@ -589,6 +603,10 @@ static void update_buttons(void)
         gboolean mine = p->kind == PLACE_CPM;
         gtk_widget_set_sensitive(p->refresh, mine && ready);
         gtk_widget_set_sensitive(GTK_WIDGET(p->drives), mine && ready);
+        gboolean on_card = p->kind == PLACE_CARD;
+        gtk_widget_set_sensitive(GTK_WIDGET(p->cards), on_card && !app.busy);
+        gtk_widget_set_sensitive(GTK_WIDGET(p->slice_pick), on_card && !app.busy && app.card);
+        gtk_widget_set_sensitive(p->card_refresh, on_card && !app.busy);
         gtk_widget_set_sensitive(GTK_WIDGET(p->kind_pick), !app.busy);
         gtk_widget_set_sensitive(p->browse_b, !app.busy);
     }
@@ -625,10 +643,11 @@ static void update_buttons(void)
         can_del = writable && files->len;
         can_ren = writable && files->len == 1 && n_here == 1;
         can_view = ready && d && files->len == 1 && n_here == 1;
-    } else if (here()->kind == PLACE_WEB) {
-        /* A page can be read, not changed. View fetches a copy first. */
+    } else if (needs_fetch(here())) {
+        /* A page and a card can be read, not changed. View fetches a copy first. */
         can_del = can_ren = FALSE;
-        can_view = files->len == 1 && n_here == 1;
+        can_view = files->len == 1 && n_here == 1 &&
+                   (here()->kind == PLACE_WEB || app.card != NULL);
     } else {
         can_del = files->len > 0;
         can_ren = n_here == 1;
@@ -1233,17 +1252,22 @@ static void copy_rows_to_cpm(GPtrArray *rows)
         job_free(j);
 }
 
-static void web_then_copy(GPtrArray *local, gpointer user);
-static void web_then_land(GPtrArray *local, gpointer user);
-static void fetch_chosen(void (*then)(GPtrArray *local, gpointer user));
+static void then_copy(GPtrArray *local, gpointer user);
+static void then_land(GPtrArray *local, gpointer user);
 static void fetch_chosen_to(Side *from, const char *dir,
                             void (*then)(GPtrArray *local, gpointer user), gpointer user);
+static void bring_chosen(void (*then)(GPtrArray *local, gpointer user));
+static void bring_chosen_to(Side *from, const char *dir,
+                            void (*then)(GPtrArray *local, gpointer user), gpointer user);
+static void card_relist(Side *s);
+static const char *card_fill_cards(Side *s);
+static void card_fill_slices(Side *s);
 
 /* A folder or a page into a folder on this PC. */
 static void copy_into_folder(Side *from, Side *to)
 {
-    if (from->kind == PLACE_WEB) {
-        fetch_chosen_to(from, to->folder, web_then_land, NULL);
+    if (needs_fetch(from)) {
+        bring_chosen_to(from, to->folder, then_land, NULL);
         return;
     }
     GPtrArray *rows = chosen(from->pick);
@@ -1290,8 +1314,8 @@ static void copy_into_folder(Side *from, Side *to)
 /* From a folder or a page onto a drive. */
 static void copy_to_drive(Side *from)
 {
-    if (from->kind == PLACE_WEB)
-        fetch_chosen(web_then_copy);
+    if (needs_fetch(from))
+        bring_chosen_to(from, temp_folder(), then_copy, NULL);
     else
         copy_rows_to_cpm(chosen(from->pick));
 }
@@ -1584,12 +1608,12 @@ static void view_local(Row *r)
     }
 }
 
-static void web_then_view(GPtrArray *local, gpointer user);
+static void then_view(GPtrArray *local, gpointer user);
 
 static void pc_view(void)
 {
-    if (here()->kind == PLACE_WEB) {
-        fetch_chosen(web_then_view);
+    if (needs_fetch(here())) {
+        bring_chosen(then_view);
         return;
     }
     Row *r = picked_one(here()->pick);
@@ -1772,7 +1796,8 @@ static void view_clicked(void) { on_cpm() ? cpm_view() : pc_view(); }
  */
 static gboolean can_copy(Side *from, Side *to)
 {
-    if (from == to || !any_chosen(from->pick) || to->kind == PLACE_WEB)
+    if (from == to || !any_chosen(from->pick) || to->kind == PLACE_WEB ||
+        to->kind == PLACE_CARD)
         return FALSE;
     if (from->kind == PLACE_CPM && to->kind == PLACE_CPM)
         return FALSE;
@@ -2490,7 +2515,7 @@ static void unpack_progress(const char *name, int done, gpointer user)
 static void unpack_done(const char *folder, GError *e, gpointer user)
 {
     Side *show_in = user;
-    web_busy(FALSE, NULL);
+    set_busy(FALSE, NULL);
     if (e) {
         if (g_error_matches(e, G_IO_ERROR, G_IO_ERROR_CANCELLED))
             say("Stopped unpacking. What came out is still there.");
@@ -2508,12 +2533,12 @@ static void unpack_done(const char *folder, GError *e, gpointer user)
 
 static void start_unpack(const char *path, const char *folder, Side *show_in)
 {
-    web_busy(TRUE, NULL);
+    set_busy(TRUE, NULL);
     arc_unpack(path, folder, unpack_progress, unpack_done, show_in);
 }
 
 /* The archive came off a page, so it is here in the temporary folder now. */
-static void web_then_unpack(GPtrArray *local, gpointer user)
+static void then_unpack(GPtrArray *local, gpointer user)
 {
     char *folder = user;
     if (local->len == 1)
@@ -2535,7 +2560,7 @@ static void unpack_where(GObject *dialog, GAsyncResult *result, gpointer user)
     if (folder && u->path)
         start_unpack(u->path, folder, &app.side[app.active ? 0 : 1]);
     else if (folder)
-        fetch_chosen_to(u->from, temp_folder(), web_then_unpack, g_steal_pointer(&folder));
+        bring_chosen_to(u->from, temp_folder(), then_unpack, g_steal_pointer(&folder));
     g_free(folder);
     g_clear_object(&f);
     g_free(u->path);
@@ -2549,7 +2574,7 @@ static void unpack_row(Side *from, Row *r)
     Unpack *u = g_new0(Unpack, 1);
     u->from = from;
     if (from->kind == PLACE_PC)
-        u->path = g_strdup(r->path);    /* already here; a page needs fetching first */
+        u->path = g_strdup(r->path);    /* already here; a page or card needs fetching */
 
     /* Offer the other panel's folder, since that is where it will be shown. */
     Side *other = &app.side[app.active ? 0 : 1];
@@ -2627,14 +2652,14 @@ static void type_local(Row *r)
     g_free(body);
 }
 
-static void web_then_type(GPtrArray *local, gpointer user);
+static void then_type(GPtrArray *local, gpointer user);
 
 static void type_file(void)
 {
     if (!app.connected || app.busy)
         return;
-    if (here()->kind == PLACE_WEB) {
-        fetch_chosen(web_then_type);
+    if (needs_fetch(here())) {
+        bring_chosen(then_type);
         return;
     }
     Row *r = picked_one(here()->pick);
@@ -3037,7 +3062,7 @@ static void edit_clicked(void)
  * with it.
  */
 
-static void web_busy(gboolean on, const char *message)
+static void set_busy(gboolean on, const char *message)
 {
     app.busy = on;
     if (message)
@@ -3053,7 +3078,7 @@ static void web_listed(GPtrArray *items, GBytes *data, GError *e, gpointer user)
     Side *s = user;
     (void)data;
     if (e) {
-        web_busy(FALSE, "Could not read the page.");
+        set_busy(FALSE, "Could not read the page.");
         if (!g_error_matches(e, G_IO_ERROR, G_IO_ERROR_CANCELLED))
             complain(e->message);
         return;
@@ -3073,7 +3098,7 @@ static void web_listed(GPtrArray *items, GBytes *data, GError *e, gpointer user)
     }
     char *text = g_strdup_printf("%u thing%s on the page", items->len,
                                  items->len == 1 ? "" : "s");
-    web_busy(FALSE, text);
+    set_busy(FALSE, text);
     g_free(text);
 }
 
@@ -3088,7 +3113,7 @@ static void set_url(Side *s, const char *url)
     gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(s->pick));
     g_list_store_remove_all(s->files);
     char *text = g_strdup_printf("Reading %s", s->url);
-    web_busy(TRUE, text);
+    set_busy(TRUE, text);
     g_free(text);
     web_list(s->url, web_listed, s);
 }
@@ -3134,7 +3159,7 @@ static void fetched_one(GPtrArray *items, GBytes *data, GError *e, gpointer user
     (void)items, (void)data;
     Fetch *f = user;
     if (e) {
-        web_busy(FALSE, "Stopped.");
+        set_busy(FALSE, "Stopped.");
         if (!g_error_matches(e, G_IO_ERROR, G_IO_ERROR_CANCELLED))
             complain(e->message);
         fetch_free(f);
@@ -3156,7 +3181,7 @@ static void fetch_next(Fetch *f)
         gpointer user = f->user;
         GPtrArray *local = g_steal_pointer(&f->local);
         fetch_free(f);
-        web_busy(FALSE, NULL);
+        set_busy(FALSE, NULL);
         then(local, user);
         return;
     }
@@ -3168,7 +3193,7 @@ static void fetch_next(Fetch *f)
     g_object_unref(file);
     g_free(path);
     if (!out) {
-        web_busy(FALSE, "Could not save it.");
+        set_busy(FALSE, "Could not save it.");
         complain(e->message);
         g_clear_error(&e);
         fetch_free(f);
@@ -3179,7 +3204,8 @@ static void fetch_next(Fetch *f)
     g_object_unref(out);
 }
 
-/* Fetch what is chosen on the page into dir, then hand the copies to then. */
+/* Fetch what is chosen on the page into dir, then hand the copies to then.
+ * Reached through bring_chosen_to, which picks between this and the card. */
 static void fetch_chosen_to(Side *from, const char *dir,
                             void (*then)(GPtrArray *local, gpointer user), gpointer user)
 {
@@ -3197,24 +3223,426 @@ static void fetch_chosen_to(Side *from, const char *dir,
     f->rows = rows;
     f->local = g_ptr_array_new_with_free_func(g_object_unref);
     f->then = then;
-    web_busy(TRUE, NULL);
+    set_busy(TRUE, NULL);
     fetch_next(f);
 }
 
 /* Into the temporary folder, for something that then wants the bytes. */
-static void fetch_chosen(void (*then)(GPtrArray *local, gpointer user))
+
+/* --- a CompactFlash card in a panel -------------------------------------- */
+
+/*
+ * The same slices the machine boots, read in a PC card reader. A listing that
+ * crawls over the serial console comes back at disk speed here.
+ *
+ * Read only, so like a web page this panel cannot be written to, and the
+ * actions that need the bytes fetch into the session's temporary folder first
+ * and then do the ordinary thing with the copies. That is why they share the
+ * then_copy, then_view, then_type and then_unpack endings with the page.
+ *
+ * There is one card for the whole program rather than one per panel, because
+ * there is one reader and because opening it twice would mean being asked for
+ * the password twice. A panel holds only which slice it is showing.
+ */
+
+static void card_relist(Side *s);
+
+/*
+ * The user area goes in Notes because a card is the only place it can be seen.
+ * A job over the serial port runs in whatever user area the machine is in, and
+ * STAT never says which that is.
+ */
+static char *card_notes(const CardFile *f)
 {
-    fetch_chosen_to(here(), temp_folder(), then, NULL);
+    GString *out = g_string_new(NULL);
+    if (f->user)
+        g_string_append_printf(out, "user %d", f->user);
+    if (f->read_only)
+        g_string_append_printf(out, "%sread only", out->len ? ", " : "");
+    if (f->system)
+        g_string_append_printf(out, "%ssystem", out->len ? ", " : "");
+    return g_string_free(out, FALSE);
 }
 
-static void web_then_copy(GPtrArray *local, gpointer user)
+/* The directory entry a row came from, which is where its blocks are. */
+static const CardFile *card_file_of(Side *s, Row *r)
+{
+    for (guint i = 0; s->card_files && i < s->card_files->len; i++) {
+        const CardFile *f = s->card_files->pdata[i];
+        if (f->user == r->user && !strcmp(f->name, r->name))
+            return f;
+    }
+    return NULL;
+}
+
+static void card_listed(GPtrArray *files, guint junk, GError *e, gpointer user)
+{
+    Side *s = user;
+    if (e) {
+        set_busy(FALSE, "The card could not be read.");
+        complain(e->message);
+        return;
+    }
+    g_clear_pointer(&s->card_files, g_ptr_array_unref);
+    s->card_files = g_ptr_array_ref(files);
+    g_list_store_remove_all(s->files);
+    for (guint i = 0; i < files->len; i++) {
+        const CardFile *f = files->pdata[i];
+        Row *r = g_object_new(ROW_TYPE, NULL);
+        r->name = g_strdup(f->name);
+        r->size = (gint64)f->records * 128;
+        r->user = f->user;
+        r->read_only = TRUE;            /* nothing here writes to a card */
+        r->notes = card_notes(f);
+        g_list_store_append(s->files, r);
+        g_object_unref(r);
+    }
+    /*
+     * An unused slice is not an empty directory, it is whatever was on the card
+     * before. Saying so is better than showing nothing and leaving the person
+     * wondering which of the two it is.
+     */
+    char *text;
+    if (!files->len && junk > 16)
+        text = g_strdup_printf("Slice %u has no CP/M directory. It has probably never been "
+                               "used: CLRDIR on the machine would make it ready.", s->slice);
+    else
+        text = g_strdup_printf("%u file%s in slice %u", files->len, files->len == 1 ? "" : "s",
+                               s->slice);
+    set_busy(FALSE, text);
+    g_free(text);
+}
+
+/* Read the slice this panel is showing. */
+static void card_relist(Side *s)
+{
+    if (!app.card || s->kind != PLACE_CARD)
+        return;
+    char *text = g_strdup_printf("Reading slice %u", s->slice);
+    set_busy(TRUE, text);
+    g_free(text);
+    card_list_async(app.card, s->slice, card_listed, s);
+}
+
+/* The slice chooser holds every slice the card has room for. */
+static void card_fill_slices(Side *s)
+{
+    guint32 n = app.card ? card_get_layout(app.card)->slices : 0;
+    GtkStringList *list = gtk_string_list_new(NULL);
+    for (guint32 i = 0; i < n; i++) {
+        char *label = g_strdup_printf("Slice %u", i);
+        gtk_string_list_append(list, label);
+        g_free(label);
+    }
+    s->filling = TRUE;
+    gtk_drop_down_set_model(s->slice_pick, G_LIST_MODEL(list));
+    if (s->slice >= n)
+        s->slice = 0;
+    gtk_drop_down_set_selected(s->slice_pick, n ? s->slice : GTK_INVALID_LIST_POSITION);
+    s->filling = FALSE;
+    g_object_unref(list);
+}
+
+static void card_opened(Card *c, GError *e, gpointer user)
+{
+    Side *s = user;
+    if (!c) {
+        set_busy(FALSE, "No card is open.");
+        complain(e->message);
+        return;
+    }
+    g_clear_pointer(&app.card, card_close);
+    app.card = c;
+    g_free(app.card_path);
+    app.card_path = g_strdup(card_path(c));
+    const CardLayout *l = card_get_layout(c);
+    char *size = g_format_size(card_size(c));
+    char *text = g_strdup_printf("%s, %s, %u slices of %s", card_path(c), size,
+                                 l->slices, l->kind == CARD_HD1K ? "8 MB" : "8.125 MB");
+    set_busy(FALSE, text);
+    g_free(text);
+    g_free(size);
+    for (int i = 0; i < 2; i++) {
+        Side *p = &app.side[i];
+        if (p->kind != PLACE_CARD)
+            continue;
+        card_fill_slices(p);
+        if (p != s) {
+            /* Its listing came off whatever card was open before. Rather than
+             * read two slices at once, empty it and let Refresh fill it. */
+            g_clear_pointer(&p->card_files, g_ptr_array_unref);
+            g_list_store_remove_all(p->files);
+        }
+    }
+    card_relist(s);
+}
+
+/* Open a card, or reuse the one already open when it is the same one. */
+static void card_use(Side *s, const char *path)
+{
+    if (!path || !*path)
+        return;
+    if (app.card && !g_strcmp0(app.card_path, path)) {
+        card_fill_slices(s);
+        card_relist(s);
+        return;
+    }
+    char *text = g_strdup_printf("Opening %s", path);
+    set_busy(TRUE, text);
+    g_free(text);
+    card_open_async(path, card_opened, s);
+}
+
+/*
+ * What the chooser offers: whatever is in a reader now, the card already open,
+ * and a way to reach an image file. An image needs no permission at all, which
+ * is how this was built and tested, so it is worth having in the list.
+ */
+#define CARD_PICK_IMAGE "An image file..."
+
+static const char *card_fill_cards(Side *s)
+{
+    GtkStringList *list = gtk_string_list_new(NULL);
+    char **found = card_devices();
+    int at = -1, n = 0;
+    for (char **p = found; p && *p; p++, n++) {
+        gtk_string_list_append(list, *p);
+        if (!g_strcmp0(*p, app.card_path))
+            at = n;
+    }
+    /*
+     * The card last used stays in the list whether or not it is in the reader,
+     * so an image opened yesterday can be picked again without browsing for it.
+     * Being in the list does not mean it is open: app.card says that.
+     */
+    if (app.card_path && at < 0) {
+        gtk_string_list_append(list, app.card_path);
+        at = n++;
+    }
+    gtk_string_list_append(list, CARD_PICK_IMAGE);
+    s->filling = TRUE;
+    gtk_drop_down_set_model(s->cards, G_LIST_MODEL(list));
+    gtk_drop_down_set_selected(s->cards, at >= 0 ? (guint)at : GTK_INVALID_LIST_POSITION);
+    s->filling = FALSE;
+    g_strfreev(found);
+    g_object_unref(list);
+    if (at < 0 && !n)
+        say("Put a card in the reader and press Refresh, or choose an image file.");
+    return at >= 0 ? app.card_path : NULL;
+}
+
+static void card_image_picked(GObject *dialog, GAsyncResult *result, gpointer user)
+{
+    GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(dialog), result, NULL);
+    char *path = f ? g_file_get_path(f) : NULL;
+    if (path)
+        card_use(user, path);
+    else
+        card_fill_cards(user);          /* put the chooser back as it was */
+    g_clear_object(&f);
+    g_free(path);
+}
+
+static void card_chosen(GObject *o, GParamSpec *ps, gpointer user)
+{
+    Side *s = user;
+    (void)o, (void)ps;
+    if (s->filling || app.busy)
+        return;
+    const char *pick = gtk_string_list_get_string(
+        GTK_STRING_LIST(gtk_drop_down_get_model(s->cards)),
+        gtk_drop_down_get_selected(s->cards));
+    if (!pick)
+        return;
+    if (!strcmp(pick, CARD_PICK_IMAGE)) {
+        GtkFileDialog *d = gtk_file_dialog_new();
+        gtk_file_dialog_set_title(d, "Open a card image");
+        gtk_file_dialog_open(d, app.window, NULL, card_image_picked, s);
+        g_object_unref(d);
+        return;
+    }
+    card_use(s, pick);
+}
+
+static void card_slice_chosen(GObject *o, GParamSpec *ps, gpointer user)
+{
+    Side *s = user;
+    (void)o, (void)ps;
+    if (s->filling || app.busy)
+        return;
+    guint at = gtk_drop_down_get_selected(s->slice_pick);
+    if (at == GTK_INVALID_LIST_POSITION)
+        return;
+    s->slice = at;
+    card_relist(s);
+}
+
+/* Refresh looks for a card again, since one may have just been put in. */
+static void card_refresh_clicked(GtkButton *b, gpointer user)
+{
+    Side *s = user;
+    (void)b;
+    if (app.busy)
+        return;
+    const char *pick = card_fill_cards(s);
+    if (app.card)
+        card_relist(s);
+    else if (pick)
+        card_use(s, pick);
+}
+
+/* --- fetching off the card ----------------------------------------------- */
+
+/*
+ * The same shape as the page's fetch, and it ends in the same four functions,
+ * so copying, viewing, typing in and unpacking all work without knowing which
+ * of the two the files came from.
+ */
+typedef struct {
+    Side *from;
+    GPtrArray *rows;                    /* card rows */
+    GPtrArray *local;                   /* the copies that landed */
+    guint at;
+    char *dir;
+    void (*then)(GPtrArray *local, gpointer user);
+    gpointer user;
+} CardFetch;
+
+static void card_fetch_free(CardFetch *f)
+{
+    g_clear_pointer(&f->rows, g_ptr_array_unref);
+    g_clear_pointer(&f->local, g_ptr_array_unref);
+    g_free(f->dir);
+    g_free(f);
+}
+
+static void card_fetch_next(CardFetch *f);
+
+static void card_fetch_progress(gsize done, gsize total, gpointer user)
+{
+    CardFetch *f = user;
+    Row *src = f->rows->pdata[f->at];
+    char *text = g_strdup_printf("Getting %s  (%u of %u)", src->name, f->at + 1, f->rows->len);
+    say(text);
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app.bar),
+                                  total ? MIN(1.0, (double)done / total) : 0);
+    g_free(text);
+}
+
+/*
+ * Files in different user areas can share a name, which no folder on this PC
+ * can, so a copy of one out of user 3 is named u3-NAME to keep them apart. User
+ * 0 is left alone, since that is nearly always what a person is looking at.
+ */
+static char *card_local_name(Row *r)
+{
+    char *safe = g_strdelimit(g_strdup(r->name), "/", '-');
+    char *out = r->user ? g_strdup_printf("u%d-%s", r->user, safe) : g_strdup(safe);
+    g_free(safe);
+    return out;
+}
+
+static void card_fetched_one(GBytes *data, GError *e, gpointer user)
+{
+    CardFetch *f = user;
+    Row *src = f->rows->pdata[f->at];
+    if (e) {
+        set_busy(FALSE, "Stopped.");
+        if (!g_error_matches(e, CARD_ERROR, CARD_CANCELLED))
+            complain(e->message);
+        card_fetch_free(f);
+        return;
+    }
+    char *name = card_local_name(src);
+    char *path = g_build_filename(f->dir, name, NULL);
+    gsize n = 0;
+    const char *p = g_bytes_get_data(data, &n);
+    GError *bad = NULL;
+    if (!g_file_set_contents_full(path, p ? p : "", (gssize)n,
+                                  G_FILE_SET_CONTENTS_CONSISTENT, 0644, &bad)) {
+        set_busy(FALSE, "Could not save it.");
+        complain(bad->message);
+        g_clear_error(&bad);
+        g_free(path);
+        g_free(name);
+        card_fetch_free(f);
+        return;
+    }
+    Row *r = g_object_new(ROW_TYPE, NULL);
+    r->name = name;                     /* takes it */
+    r->path = path;                     /* takes it */
+    g_ptr_array_add(f->local, r);
+    f->at++;
+    card_fetch_next(f);
+}
+
+static void card_fetch_next(CardFetch *f)
+{
+    if (f->at >= f->rows->len) {
+        void (*then)(GPtrArray *, gpointer) = f->then;
+        gpointer user = f->user;
+        GPtrArray *local = g_steal_pointer(&f->local);
+        card_fetch_free(f);
+        set_busy(FALSE, NULL);
+        then(local, user);
+        return;
+    }
+    Row *src = f->rows->pdata[f->at];
+    const CardFile *cf = card_file_of(f->from, src);
+    if (!cf) {
+        set_busy(FALSE, "That file is no longer in the listing. Press Refresh.");
+        card_fetch_free(f);
+        return;
+    }
+    card_fetch_progress(0, 0, f);
+    card_fetch_async(app.card, f->from->slice, cf, card_fetch_progress, card_fetched_one, f);
+}
+
+static void card_fetch_chosen_to(Side *from, const char *dir,
+                                 void (*then)(GPtrArray *local, gpointer user), gpointer user)
+{
+    GPtrArray *rows = chosen(from->pick);
+    if (!rows->len || !dir || !app.card) {
+        g_ptr_array_unref(rows);
+        return;
+    }
+    CardFetch *f = g_new0(CardFetch, 1);
+    f->from = from;
+    f->dir = g_strdup(dir);
+    f->rows = rows;
+    f->local = g_ptr_array_new_with_free_func(g_object_unref);
+    f->then = then;
+    f->user = user;
+    set_busy(TRUE, NULL);
+    card_fetch_next(f);
+}
+
+/* Either kind of panel whose files have to be brought over before anything. */
+static gboolean needs_fetch(Side *s) { return s->kind == PLACE_WEB || s->kind == PLACE_CARD; }
+
+static void bring_chosen_to(Side *from, const char *dir,
+                            void (*then)(GPtrArray *local, gpointer user), gpointer user)
+{
+    if (from->kind == PLACE_CARD)
+        card_fetch_chosen_to(from, dir, then, user);
+    else
+        fetch_chosen_to(from, dir, then, user);
+}
+
+static void bring_chosen(void (*then)(GPtrArray *local, gpointer user))
+{
+    bring_chosen_to(here(), temp_folder(), then, NULL);
+}
+
+
+static void then_copy(GPtrArray *local, gpointer user)
 {
     (void)user;
     copy_rows_to_cpm(local);            /* takes them */
 }
 
 /* Straight into a folder the person picked, so the copies are theirs to keep. */
-static void web_then_land(GPtrArray *local, gpointer user)
+static void then_land(GPtrArray *local, gpointer user)
 {
     (void)user;
     char *text = g_strdup_printf("Got %u file%s.", local->len, local->len == 1 ? "" : "s");
@@ -3223,7 +3651,7 @@ static void web_then_land(GPtrArray *local, gpointer user)
     g_ptr_array_unref(local);
 }
 
-static void web_then_view(GPtrArray *local, gpointer user)
+static void then_view(GPtrArray *local, gpointer user)
 {
     (void)user;
     if (local->len == 1)
@@ -3231,7 +3659,7 @@ static void web_then_view(GPtrArray *local, gpointer user)
     g_ptr_array_unref(local);
 }
 
-static void web_then_type(GPtrArray *local, gpointer user)
+static void then_type(GPtrArray *local, gpointer user)
 {
     (void)user;
     if (local->len == 1)
@@ -3785,7 +4213,8 @@ static void kind_chosen(GObject *o, GParamSpec *ps, gpointer user);
 static void build_side(Side *s)
 {
     s->kind_pick = GTK_DROP_DOWN(gtk_drop_down_new_from_strings(
-        (const char *[]){ "This PC", "A web page", "The machine", NULL }));
+        (const char *[]){ "This PC", "A web page", "The machine", "A card in a reader",
+                          NULL }));
     set_tip(GTK_WIDGET(s->kind_pick), "What this panel shows");
     g_signal_connect(s->kind_pick, "notify::selected", G_CALLBACK(kind_chosen), s);
 
@@ -3816,9 +4245,28 @@ static void build_side(Side *s)
     add(drive_row, GTK_WIDGET(s->drives));
     add(drive_row, s->refresh);
 
+    /* A card: which card, which slice, and look again. */
+    GtkWidget *card_row = hbox();
+    s->cards = GTK_DROP_DOWN(gtk_drop_down_new(NULL, NULL));
+    gtk_widget_set_hexpand(GTK_WIDGET(s->cards), TRUE);
+    set_tip(GTK_WIDGET(s->cards), "Which card to read. An image file of one can be opened too, "
+                                  "and needs no password.");
+    g_signal_connect(s->cards, "notify::selected", G_CALLBACK(card_chosen), s);
+    s->slice_pick = GTK_DROP_DOWN(gtk_drop_down_new(NULL, NULL));
+    set_tip(GTK_WIDGET(s->slice_pick),
+            "Which slice. These are the same slices the machine boots and lettered drives.");
+    g_signal_connect(s->slice_pick, "notify::selected", G_CALLBACK(card_slice_chosen), s);
+    s->card_refresh = gtk_button_new_with_label("Refresh");
+    set_tip(s->card_refresh, "Look for a card again, and read this slice again");
+    g_signal_connect(s->card_refresh, "clicked", G_CALLBACK(card_refresh_clicked), s);
+    add(card_row, GTK_WIDGET(s->cards));
+    add(card_row, GTK_WIDGET(s->slice_pick));
+    add(card_row, s->card_refresh);
+
     s->bars = gtk_stack_new();
     gtk_stack_add_named(GTK_STACK(s->bars), files_row, "files");
     gtk_stack_add_named(GTK_STACK(s->bars), drive_row, "drive");
+    gtk_stack_add_named(GTK_STACK(s->bars), card_row, "card");
     gtk_widget_set_hexpand(s->bars, TRUE);
     GtkWidget *bar = hbox();
     add(bar, GTK_WIDGET(s->kind_pick));
@@ -3871,6 +4319,18 @@ static void show_place(Side *s, PlaceKind want)
         else
             say("Connect to the machine first.");
         break;
+    case PLACE_CARD: {
+        place_shown(s);
+        g_list_store_remove_all(s->files);
+        g_clear_pointer(&s->card_files, g_ptr_array_unref);
+        const char *pick = card_fill_cards(s);
+        card_fill_slices(s);
+        if (app.card)
+            card_relist(s);
+        else if (pick)
+            card_use(s, pick);          /* asking for this panel is asking for the card */
+        break;
+    }
     }
     update_buttons();
 }
@@ -4587,7 +5047,9 @@ static void save_settings(void)
  */
 static void save_sides(void)
 {
-    static const char *const kinds[] = { "pc", "web", "cpm" };
+    static const char *const kinds[] = { "pc", "web", "cpm", "card" };
+    if (app.card_path)
+        g_key_file_set_string(app.settings, "window", "card", app.card_path);
     for (int i = 0; i < 2; i++) {
         Side *s = &app.side[i];
         char *key = g_strdup_printf("side%d", i);
@@ -4598,6 +5060,9 @@ static void save_sides(void)
             g_key_file_set_string(app.settings, "window", key, s->folder);
             g_free(key);
         }
+        key = g_strdup_printf("side%d-slice", i);
+        g_key_file_set_integer(app.settings, "window", key, (int)s->slice);
+        g_free(key);
         if (s->url) {
             key = g_strdup_printf("side%d-url", i);
             g_key_file_set_string(app.settings, "window", key, s->url);
@@ -4624,6 +5089,7 @@ static char *side_setting(int i, const char *what)
 
 static void load_sides(void)
 {
+    app.card_path = g_key_file_get_string(app.settings, "window", "card", NULL);
     char *old_folder = g_key_file_get_string(app.settings, "window", "folder", NULL);
     char *old_drive = g_key_file_get_string(app.settings, "window", "drive", NULL);
     for (int i = 0; i < 2; i++) {
@@ -4631,6 +5097,10 @@ static void load_sides(void)
         s->folder = side_setting(i, "folder");
         s->url = side_setting(i, "url");
         s->drive_letter = side_setting(i, "drive");
+        char *slice_key = g_strdup_printf("side%d-slice", i);
+        int slice = g_key_file_get_integer(app.settings, "window", slice_key, NULL);
+        s->slice = slice > 0 ? (guint32)slice : 0;
+        g_free(slice_key);
         if (!s->folder && i == 0 && old_folder)
             s->folder = g_strdup(old_folder);
         if (!s->drive_letter && i == 1 && old_drive)
@@ -4643,10 +5113,15 @@ static void load_sides(void)
             want = PLACE_WEB;
         else if (!g_strcmp0(kind, "cpm"))
             want = PLACE_CPM;
+        else if (!g_strcmp0(kind, "card"))
+            want = PLACE_CARD;
         g_free(kind);
-        /* A panel saved on a web page opens on its folder instead: fetching a
-         * page before the window is even up would be a surprise. */
-        if (want == PLACE_WEB)
+        /*
+         * A panel saved on a web page or a card opens on its folder instead.
+         * Fetching a page before the window is even up would be a surprise, and
+         * a card would ask for the password before anything was on screen.
+         */
+        if (want == PLACE_WEB || want == PLACE_CARD)
             want = PLACE_PC;
         s->kind = want;
         if (want == PLACE_PC)
@@ -4667,6 +5142,9 @@ static gboolean close_window(void)
     save_settings();
     web_stop();
     g_clear_pointer(&app.edits, g_ptr_array_unref);     /* each copy goes with its window */
+    card_cancel();
+    g_clear_pointer(&app.card, card_close);             /* which stops the reader */
+    g_clear_pointer(&app.card_path, g_free);
     temp_clear();
     disconnect_port("Not connected");
     g_clear_handle_id(&app.reload_timer, g_source_remove);

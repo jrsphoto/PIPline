@@ -227,6 +227,13 @@ GPtrArray *card_parse_dir(const guint8 *dir, gsize n, guint *junk)
 struct _Card {
     char *path;
     gboolean device;
+    /*
+     * One read at a time. The pipe to pipline-card carries a request and then
+     * its answer, so two threads using it at once would read each other's
+     * bytes. The window only runs one card job at a time, but a lock here means
+     * that staying true is not something the window has to remember.
+     */
+    GMutex lock;
     guint64 size;
     CardLayout layout;
     GFileInputStream *file;             /* an image, read as ourselves */
@@ -304,6 +311,7 @@ void card_close(Card *c)
         return;
     card_stop_reader(c);
     g_clear_object(&c->file);
+    g_mutex_clear(&c->lock);
     g_free(c->path);
     g_free(c);
 }
@@ -317,10 +325,8 @@ void card_close(Card *c)
  */
 #define CHUNK (1024u * 1024u)
 
-static gboolean read_at(Card *c, guint64 offset, void *buf, gsize n, GError **error)
+static gboolean read_once(Card *c, guint64 offset, void *buf, gsize n, GError **error)
 {
-    if (!n)
-        return TRUE;
     if (c->size && (offset > c->size || n > c->size - offset)) {
         g_set_error(error, CARD_ERROR, CARD_FAILED, "That is past the end of the card.");
         return FALSE;
@@ -368,6 +374,16 @@ static gboolean read_at(Card *c, guint64 offset, void *buf, gsize n, GError **er
         n -= want;
     }
     return TRUE;
+}
+
+static gboolean read_at(Card *c, guint64 offset, void *buf, gsize n, GError **error)
+{
+    if (!n)
+        return TRUE;
+    g_mutex_lock(&c->lock);
+    gboolean ok = read_once(c, offset, buf, n, error);
+    g_mutex_unlock(&c->lock);
+    return ok;
 }
 
 static gboolean start_reader(Card *c, GError **error)
@@ -426,6 +442,7 @@ static Card *open_card(const char *path, GError **error)
 {
     Card *c = g_new0(Card, 1);
     c->path = g_strdup(path);
+    g_mutex_init(&c->lock);
 
     GStatBuf st;
     if (g_stat(path, &st) != 0) {

@@ -67,11 +67,17 @@ and sending it straight back.
    or Shift to select more than one.
 
 The line under the buttons says what the machine is doing: at the Boot prompt,
-at a CP/M prompt, in the Monitor, running a ROM program, or busy. It works this
+at a CP/M prompt, in the Monitor, running a ROM program, waiting at an ok
+prompt, or busy. It works this
 out from the console, and it matters, because the Monitor shows the memory bank
 and a `>`, so its prompt reads as `8E>` and looks exactly like a CP/M prompt for
 user 8 drive E. PIPLine tells them apart by watching the loader say which
 program it started, and it will not type CP/M commands into the Monitor.
+
+If you connect to a machine that is already in Forth or a BASIC, there was no
+such message to see, so it goes by the `ok` those wait at instead. That is why
+the command box and **Type the file in** work in Forth even when PIPLine did not
+start it.
 
 You can see each CP/M command in the terminal as PIPLine types it.
 

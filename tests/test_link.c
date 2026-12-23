@@ -122,12 +122,32 @@ static void test_where(void)
     g_assert_cmpint(link_classify("\r\n8E>", NULL), ==, WHERE_CPM);
 
     g_assert_cmpint(link_classify("\r\nForth\r\n", "Forth"), ==, WHERE_APP);
+
+    /*
+     * The ok that Forth and both BASICs wait at, which is all that is left when
+     * PIPLine never saw the loader start them. Each spelling is what its own
+     * source prints: CamelForth "ok " lowercase, Nascom BASIC "Ok" then CRLF,
+     * Tasty BASIC "OK" then a bare CR.
+     */
+    g_assert_cmpint(link_classify("\r\nok ", NULL), ==, WHERE_APP);
+    g_assert_cmpint(link_classify("\r\nOk\r\n", NULL), ==, WHERE_APP);
+    g_assert_cmpint(link_classify("OK\r", NULL), ==, WHERE_APP);
+
+    /* A dozen RomWBW drivers print OK on the end of a line while booting. Those
+     * are not a prompt, and neither is any of the three monitors in the ROM. */
+    g_assert_cmpint(link_classify("\r\nIDE0: SanDisk SDCFB-64 OK\r\n", NULL), ==, WHERE_BUSY);
+    g_assert_cmpint(link_classify("\r\nUnit 0 status OK", NULL), ==, WHERE_BUSY);
+    g_assert_cmpint(link_classify("\r\n8E>", NULL), ==, WHERE_CPM);    /* RomWBW Monitor */
+    g_assert_cmpint(link_classify("\r\n*", NULL), ==, WHERE_BUSY);     /* chip U2's SCM */
     g_assert_cmpint(link_classify("\r\nbootdev: ", NULL), ==, WHERE_BOOTDEV);
     g_assert_cmpint(link_classify("", NULL), ==, WHERE_UNKNOWN);
     g_assert_cmpint(link_classify("\r\nCopying files", NULL), ==, WHERE_BUSY);
 
     char *text = link_where_text(WHERE_APP, "Tasty BASIC");
     g_assert_cmpstr(text, ==, "Tasty BASIC is running");
+    g_free(text);
+    text = link_where_text(WHERE_APP, NULL);
+    g_assert_cmpstr(text, ==, "Waiting at an ok prompt");
     g_free(text);
 }
 

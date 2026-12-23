@@ -445,6 +445,17 @@ gboolean link_ends_in_prompt(const char *text)
 #define BOOT_PROMPT "Boot \\[H=Help\\]:\\s*$"
 #define MON_PROMPT  "(?:^|[\\r\\n])[0-9A-F]{2}>\\s*$"
 
+/*
+ * Forth and both BASICs in the ROM wait at an ok, which is the only sign left
+ * when PIPLine did not see the loader start them: connecting to a machine that
+ * is already in Forth, say. Checked against everything else in the ROM:
+ *   the RomWBW Monitor shows the memory bank and '>', the Hardware Monitor just
+ *   prints Not Implemented, and the Small Computer Monitor on chip U2 uses '*'.
+ * A dozen drivers do carry an "OK" status string, but they print it on the end
+ * of a line, as in "IDE0: ... OK", so wanting the whole line keeps those out.
+ */
+#define OK_PROMPT   "(?:^|[\\r\\n])[ \\t]*[Oo][Kk][ \\t\\r\\n]*$"
+
 /* ROM applications that hand over to a CP/M prompt, so WHERE_CPM is right. */
 static gboolean app_is_cpm(const char *app)
 {
@@ -465,6 +476,8 @@ Where link_classify(const char *screen, const char *app)
     }
     if (link_ends_in_prompt(screen))
         return WHERE_CPM;
+    if (matches(OK_PROMPT, screen))
+        return WHERE_APP;               /* something that takes lines, name unknown */
     return blank(screen) ? WHERE_UNKNOWN : WHERE_BUSY;
 }
 
@@ -613,7 +626,8 @@ char *link_where_text(Where w, const char *app)
     case WHERE_MONITOR:
         return g_strdup("In the Monitor");
     case WHERE_APP:
-        return app ? g_strdup_printf("%s is running", app) : g_strdup("A ROM program is running");
+        /* With no name, all that is known is that it is waiting to be typed at. */
+        return app ? g_strdup_printf("%s is running", app) : g_strdup("Waiting at an ok prompt");
     case WHERE_BOOTDEV:
         return g_strdup("Fuzix is asking which partition to use");
     case WHERE_BUSY:
@@ -830,7 +844,12 @@ static gboolean need_prompt(Link *l, GError **error)
         FAIL(error, "Fuzix is asking which partition to use. PIPLine copies files to CP/M.");
         return FALSE;
     case WHERE_APP:
-        FAIL(error, "%s is running on the machine, not CP/M. Leave it first.", l->app);
+        /* The name is only known when the loader was seen starting it. */
+        if (l->app)
+            FAIL(error, "%s is running on the machine, not CP/M. Leave it first.", l->app);
+        else
+            FAIL(error, "The machine is waiting at an ok prompt, which is Forth or a BASIC, "
+                        "not CP/M. Leave it first.");
         return FALSE;
     case WHERE_BUSY:
         FAIL(error, "The machine is not at a CP/M prompt. Finish the program that is running, "

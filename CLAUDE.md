@@ -77,9 +77,22 @@ memory bank then `>`, so `8E>` is also a valid CP/M prompt for user 8 drive E.
 `Booting Disk Unit`, `Restarting System` and `Boot [H=Help]:` messages, which
 all come from `Source/HBIOS/romldr.asm`, so they hold for any RomWBW build.
 
-The one case this cannot resolve is connecting while the machine is already in
-the Monitor: no `Loading Monitor` was seen, so `8E>` reads as CP/M. Documented
-in `need_prompt`, harmless in practice.
+When no `Loading` was seen, `OK_PROMPT` is the fallback: Forth and both BASICs
+wait at an `ok`, and nothing else in the ROM does. This was checked rather than
+assumed. The RomWBW Monitor shows the bank and `>`, the Hardware Monitor only
+prints "Not Implemented", and the Small Computer Monitor on chip U2 uses `*`.
+About a dozen drivers carry an `"OK$"` status string, but they print it on the
+end of a line, as in `IDE0: ... OK`, so matching the whole line keeps them out.
+All of those cases are in `tests/test_link.c`.
+
+Without the fallback, connecting to a machine already in Forth left it reading
+as `WHERE_BUSY`, and both `link_run` and `link_type_file` refuse that, so the
+command box and Type the file in did nothing in exactly the place they were
+written for.
+
+The one case still unresolved is connecting while the machine is already in the
+Monitor: no `Loading Monitor` was seen, so `8E>` reads as CP/M. Documented in
+`need_prompt`, harmless in practice, and pinned by a test.
 
 `need_prompt` refuses on every `Where` that is not a CP/M prompt, each with its
 own message. That is the guard that stops CP/M commands going into the Monitor.

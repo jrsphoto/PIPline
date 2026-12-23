@@ -3214,7 +3214,10 @@ static void cell_setup(GtkSignalListItemFactory *f, GtkListItem *item, gpointer 
     (void)f;
     Column col = GPOINTER_TO_INT(user);
     GtkWidget *label = gtk_label_new(NULL);
-    gtk_label_set_xalign(GTK_LABEL(label), col == COL_SIZE || col == COL_BYTES ? 1 : 0);
+    gboolean right = col == COL_SIZE || col == COL_BYTES;
+    gtk_label_set_xalign(GTK_LABEL(label), right ? 1 : 0);
+    if (right)
+        gtk_widget_set_margin_end(label, 10);   /* or it sits against the next column */
     g_object_set_data(G_OBJECT(label), "item", item);     /* for the right-click menu */
     if (col != COL_NAME) {
         gtk_list_item_set_child(item, label);

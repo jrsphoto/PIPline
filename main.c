@@ -4185,7 +4185,8 @@ static void show_look(void)
     GtkWidget *pl = gtk_label_new("Wait after each line");
     gtk_label_set_xalign(GTK_LABEL(pl), 0);
     gtk_grid_attach(GTK_GRID(grid), pl, 0, 10, 1, 1);
-    GtkWidget *pace = gtk_spin_button_new_with_range(0, 5000, 50);
+    /* Not from zero: zero reads as unset and would quietly become the default. */
+    GtkWidget *pace = gtk_spin_button_new_with_range(10, 5000, 10);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(pace),
                               g_key_file_get_integer(app.settings, "machine", "line-pause", NULL)
                                   ?: 250);

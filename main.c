@@ -3689,6 +3689,7 @@ static void run_rules(Job *j, Link *l)
             link_set_program(l, b->name, b->leave, b->monitor);
     }
     link_set_refusals(l, (const char *const *)j->items->pdata);
+    link_set_pace(l, j->want);
 }
 
 static void done_rules(Job *j) { (void)j; }
@@ -3704,6 +3705,7 @@ static void send_rules(void)
         g_ptr_array_add(j->found, boot_item_copy(app.boot_list->pdata[i]));
     /* A NULL-ended list, which is what link_set_refusals wants. */
     j->items = g_ptr_array_new_with_free_func(g_free);
+    j->want = g_key_file_get_integer(app.settings, "machine", "line-pause", NULL);
     char *words = g_key_file_get_string(app.settings, "machine", "refusals", NULL);
     char **split = words ? g_strsplit(words, ",", -1) : NULL;
     for (char **p = split; p && *p; p++) {
@@ -4072,6 +4074,13 @@ static void refusals_changed(GtkEditable *e)
     send_rules();
 }
 
+static void pace_changed(GtkSpinButton *b)
+{
+    g_key_file_set_integer(app.settings, "machine", "line-pause",
+                           gtk_spin_button_get_value_as_int(b));
+    send_rules();
+}
+
 static void tips_toggled(GtkCheckButton *b)
 {
     show_tips(gtk_check_button_get_active(b));
@@ -4172,6 +4181,20 @@ static void show_look(void)
                       "what the ROM's own Forth and BASICs say; this is for anything else.");
     g_signal_connect(refusals, "changed", G_CALLBACK(refusals_changed), NULL);
     gtk_grid_attach(GTK_GRID(grid), refusals, 1, 9, 3, 1);
+
+    GtkWidget *pl = gtk_label_new("Wait after each line");
+    gtk_label_set_xalign(GTK_LABEL(pl), 0);
+    gtk_grid_attach(GTK_GRID(grid), pl, 0, 10, 1, 1);
+    GtkWidget *pace = gtk_spin_button_new_with_range(0, 5000, 50);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(pace),
+                              g_key_file_get_integer(app.settings, "machine", "line-pause", NULL)
+                                  ?: 250);
+    set_tip(pace, "Milliseconds that Type the file in waits after a line the machine says "
+                  "nothing back to, which is most lines of a Forth definition. Lower is "
+                  "quicker. Too low and a line arrives while the machine is still busy with "
+                  "the last one, and it has almost no room to hold it.");
+    g_signal_connect(pace, "value-changed", G_CALLBACK(pace_changed), NULL);
+    gtk_grid_attach(GTK_GRID(grid), pace, 1, 10, 1, 1);
 
     GtkWidget *buttons = hbox(), *gap = hbox();
     gtk_widget_set_hexpand(gap, TRUE);

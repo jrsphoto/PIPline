@@ -131,6 +131,13 @@ You can see each CP/M command in the terminal as PIPLine types it.
   * It waits for each line to be dealt with before sending the next. Pasting
     into the terminal instead would lose characters, because the machine has
     almost no room to hold what arrives.
+  * Forth answers `ok` to a line it has taken, and then the next goes straight
+    out. It says nothing at all in the middle of a `: ... ;` definition, and
+    BASIC says nothing when it stores a numbered line, so those wait instead.
+    **Wait after each line** in Settings is how long, 250 milliseconds to start
+    with. Most lines of a Forth definition pay it, so it is what decides how
+    long a file takes. Lower it if you are impatient; raise it if lines start
+    arriving damaged.
   * It stops at the first line the machine refuses, and says which line it was
     and what the machine said. It knows the wording of the ROM Forth, Nascom
     BASIC and Tasty BASIC. If yours is something else, put what it says into

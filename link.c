@@ -42,6 +42,7 @@ struct Link {
     char *app;                  /* ROM application the loader last said it started */
     GHashTable *programs;       /* name -> Program, what the window was told about this machine */
     char **refusals;            /* extra wording its Forth or BASIC uses to refuse a line */
+    int pace;                   /* ms to wait after a typed line that says nothing back */
     GPtrArray *drives;
     char rom;                   /* letter of the ROM disk */
     gboolean stale;             /* the drive letters must be read again */
@@ -250,6 +251,8 @@ void link_set_refusals(Link *l, const char *const *words)
     g_strfreev(l->refusals);
     l->refusals = words ? g_strdupv((char **)words) : NULL;
 }
+
+void link_set_pace(Link *l, int ms) { l->pace = CLAMP(ms, 0, 5000); }
 
 static Program *program_for(Link *l, const char *app)
 {
@@ -1897,7 +1900,14 @@ gboolean link_line_wrong(const char *said, const char *const *extra)
 }
 
 /* Silence after a line that is taken to mean it is ready for the next one. */
-#define LINE_QUIET 1.0
+/*
+ * How long to wait after a line that says nothing back, when nothing has been
+ * set. Most lines of a Forth definition say nothing, so this is paid on nearly
+ * every one of them and is what makes typing a file in feel slow. Shorter is
+ * quicker; too short and a line arrives while the interpreter is still chewing
+ * the last one, and the Z180 has almost no room to hold it.
+ */
+#define LINE_QUIET_MS 250
 
 /*
  * Type one line and wait for whatever is listening to deal with it.
@@ -1918,7 +1928,7 @@ static char *type_line(Link *l, const char *line, GError **error)
             last = now();
             if (matches("\\b[Oo]k\\s*$", said->str))
                 break;
-        } else if (now() - last > LINE_QUIET) {
+        } else if (now() - last > (l->pace ? l->pace : LINE_QUIET_MS) / 1000.0) {
             break;
         }
     }

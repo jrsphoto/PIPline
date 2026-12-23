@@ -128,6 +128,8 @@ void link_set_keys(Link *l, LinkKeys keys, gpointer user);
  */
 void link_set_program(Link *l, const char *app, const char *leave, gboolean monitor);
 void link_set_refusals(Link *l, const char *const *words);
+/* How long to wait after a typed line that says nothing back, in milliseconds. */
+void link_set_pace(Link *l, int ms);
 void link_forget_programs(Link *l);
 char *link_run(Link *l, const char *text, gboolean *came_back, GError **error);
 

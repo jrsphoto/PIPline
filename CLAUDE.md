@@ -89,6 +89,7 @@ in seconds after being missed by every other check.
 | `tests/test_arc.c` | Pure parts of `arc.c`. Needs no archive |
 | `tests/test_card.c` | Pure parts of `card.c`. Needs no card |
 | `MACHINE.md` | What the machine does and how that was established. Read before touching `link.c` |
+| `PORTING.md` | What is Linux-only, for a Mac build. Nothing in it has been compiled on a Mac |
 
 John has the machine on the bench and tests against real hardware. When a
 question is about what the machine does, the answer is in his RomWBW checkout

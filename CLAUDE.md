@@ -77,6 +77,15 @@ memory bank then `>`, so `8E>` is also a valid CP/M prompt for user 8 drive E.
 `Booting Disk Unit`, `Restarting System` and `Boot [H=Help]:` messages, which
 all come from `Source/HBIOS/romldr.asm`, so they hold for any RomWBW build.
 
+`AWAY_PROMPT` is tested before everything else, because nothing else on the
+screen means anything while the console belongs to another port. RomWBW's
+`conpoll` hands the console to whichever port sends two spaces in a row, so on
+a machine with a video card it can land there and repeat `Console on Unit #2`
+many times while this port goes deaf. `take_console` sends the two spaces back,
+and `need_prompt`, `link_run`, `link_type_file` and `link_to_boot` all call it
+first. Sending them is safe at a prompt that is already ours: they are only
+whitespace, and they are the same two the person would press.
+
 When no `Loading` was seen, `OK_PROMPT` is the fallback: Forth and both BASICs
 wait at an `ok`, and nothing else in the ROM does. This was checked rather than
 assumed. The RomWBW Monitor shows the bank and `>`, the Hardware Monitor only

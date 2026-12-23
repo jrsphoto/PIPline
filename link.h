@@ -47,6 +47,7 @@ typedef enum {
     WHERE_MONITOR,              /* the RomWBW Monitor */
     WHERE_APP,                  /* another ROM application: Forth, a BASIC, and so on */
     WHERE_BOOTDEV,              /* Fuzix, asking bootdev: */
+    WHERE_AWAY,                 /* the console went to a video card, so this port is deaf */
 } Where;
 
 /*

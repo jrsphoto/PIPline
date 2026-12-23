@@ -68,7 +68,7 @@ and sending it straight back.
 
 The line under the buttons says what the machine is doing: at the Boot prompt,
 at a CP/M prompt, in the Monitor, running a ROM program, waiting at an ok
-prompt, or busy. It works this
+prompt, busy, or with its console on the video screen. It works this
 out from the console, and it matters, because the Monitor shows the memory bank
 and a `>`, so its prompt reads as `8E>` and looks exactly like a CP/M prompt for
 user 8 drive E. PIPLine tells them apart by watching the loader say which
@@ -86,6 +86,12 @@ You can see each CP/M command in the terminal as PIPLine types it.
   once the new one has its proper name, so a failure at any step leaves one
   good copy, and the message says where it is. The drive needs space for both.
 * Names that do not fit CP/M are shortened. It shows you the new names first.
+* RomWBW gives the console to whichever port asks for it, so it can end up on
+  a video card, and then it says `Console on Unit #2`, sometimes over and over,
+  and this serial port goes deaf. PIPLine now sees that for what it is, says so
+  in the **Machine** line, and asks for the console back by itself the moment
+  it needs the machine. The two spaces it sends are the same ones **Move
+  console here** sends, and the same ones you would press.
 * **Convert text files** changes the line ends in plain text, both ways. It
   does not change programs. Turn it off to get an exact copy.
 * The address box takes a web address as well as a folder. Put in

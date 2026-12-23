@@ -140,6 +140,19 @@ static void test_where(void)
     g_assert_cmpint(link_classify("\r\n8E>", NULL, FALSE), ==, WHERE_CPM);    /* RomWBW Monitor */
     g_assert_cmpint(link_classify("\r\n*", NULL, FALSE), ==, WHERE_BUSY);     /* chip U2's SCM */
     g_assert_cmpint(link_classify("\r\nbootdev: ", NULL, FALSE), ==, WHERE_BOOTDEV);
+
+    /*
+     * RomWBW hands the console to whichever port asks for it, and says so. On
+     * a machine with a video card it can say it many times over. Nothing else
+     * on the screen means anything while the console is elsewhere, so this
+     * beats every other reading.
+     */
+    g_assert_cmpint(link_classify("\r\n\r\n  Console on Unit #2", NULL, FALSE), ==, WHERE_AWAY);
+    g_assert_cmpint(link_classify("  Console on Unit #2  Console on Unit #2\r\n", NULL, FALSE),
+                    ==, WHERE_AWAY);
+    /* Once it is back, the prompt underneath reads normally again. */
+    g_assert_cmpint(link_classify("  Console on Unit #0\r\n\r\nBoot [H=Help]: ", NULL, FALSE),
+                    ==, WHERE_BOOT);
     g_assert_cmpint(link_classify("", NULL, FALSE), ==, WHERE_UNKNOWN);
     g_assert_cmpint(link_classify("\r\nCopying files", NULL, FALSE), ==, WHERE_BUSY);
 
@@ -148,6 +161,9 @@ static void test_where(void)
     g_free(text);
     text = link_where_text(WHERE_APP, NULL);
     g_assert_cmpstr(text, ==, "Waiting at an ok prompt");
+    g_free(text);
+    text = link_where_text(WHERE_AWAY, NULL);
+    g_assert_cmpstr(text, ==, "The console is on the video screen");
     g_free(text);
 }
 

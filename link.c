@@ -497,6 +497,14 @@ gboolean link_ends_in_prompt(const char *text)
  */
 #define OK_PROMPT   "(?:^|[\\r\\n])[ \\t]*[Oo][Kk][ \\t\\r\\n]*$"
 
+/*
+ * RomWBW polls every serial port and keyboard for two spaces in a row and hands
+ * the console to whoever asks (romldr.asm, conpoll). When it lands on a video
+ * card this port goes deaf, and the machine says so, sometimes over and over.
+ * Two spaces ask for it back, which is what Move console here sends.
+ */
+#define AWAY_PROMPT "Console on Unit #\\d+\\s*$"
+
 /* ROM applications that hand over to a CP/M prompt, so WHERE_CPM is right. */
 static gboolean app_is_cpm(const char *app)
 {
@@ -505,6 +513,10 @@ static gboolean app_is_cpm(const char *app)
 
 Where link_classify(const char *screen, const char *app, gboolean app_is_monitor)
 {
+    /* First, because nothing else on the screen means anything while the
+     * console is somewhere else. */
+    if (matches(AWAY_PROMPT, screen))
+        return WHERE_AWAY;
     if (matches(BOOT_PROMPT, screen))
         return WHERE_BOOT;
     /* Fuzix asks which partition holds the files. */
@@ -684,6 +696,8 @@ char *link_where_text(Where w, const char *app)
         return app ? g_strdup_printf("%s is running", app) : g_strdup("Waiting at an ok prompt");
     case WHERE_BOOTDEV:
         return g_strdup("Fuzix is asking which partition to use");
+    case WHERE_AWAY:
+        return g_strdup("The console is on the video screen");
     case WHERE_BUSY:
         return g_strdup("A program is running");
     default:
@@ -813,6 +827,28 @@ Where link_where(Link *l)
     return w;
 }
 
+/*
+ * Ask for the console back. Two spaces is what the machine listens for, and it
+ * is what the person would press, so there is nothing here they would not do.
+ * At a prompt that already belongs to us the spaces are only whitespace.
+ */
+static gboolean take_console(Link *l, GError **error)
+{
+    link_write(l, "  ", 2);
+    double end = now() + 4;
+    while (carry_on(l, error)) {
+        read_text(l, NULL);
+        if (link_where(l) != WHERE_AWAY)
+            return TRUE;
+        if (now() > end) {
+            FAIL(error, "The console is on the video screen and did not come back. Press the "
+                        "space bar two times in the terminal here.");
+            return FALSE;
+        }
+    }
+    return FALSE;
+}
+
 /* Type like a person: one key, then wait for its echo. */
 static void type_text(Link *l, const char *text)
 {
@@ -888,6 +924,8 @@ static char *wait_prompt(Link *l, double quiet, GError **error)
 static gboolean need_prompt(Link *l, GError **error)
 {
     read_text(l, NULL);
+    if (link_where(l) == WHERE_AWAY && !take_console(l, error))
+        return FALSE;
     switch (link_where(l)) {
     case WHERE_BOOT:
         FAIL(error, AT_BOOT);
@@ -1560,6 +1598,8 @@ static char *boot_command(Link *l, const char *text, double quiet, GError **erro
 gboolean link_to_boot(Link *l, GError **error)
 {
     read_text(l, NULL);
+    if (link_where(l) == WHERE_AWAY && !take_console(l, error))
+        return FALSE;
     Where w = link_where(l);
     if (w == WHERE_BOOT)
         return TRUE;
@@ -1694,6 +1734,8 @@ char *link_run(Link *l, const char *text, gboolean *came_back, GError **error)
 {
     *came_back = FALSE;
     read_text(l, NULL);
+    if (link_where(l) == WHERE_AWAY && !take_console(l, error))
+        return NULL;
     Where start = link_where(l);
     if (start == WHERE_BUSY) {
         FAIL(error, "The machine is in the middle of something. Wait for it to finish, or clear "
@@ -1839,6 +1881,8 @@ gboolean link_type_file(Link *l, GBytes *text, LinkProgress progress, gpointer u
         return FALSE;
     }
     read_text(l, NULL);
+    if (link_where(l) == WHERE_AWAY && !take_console(l, error))
+        return FALSE;
     if (link_where(l) == WHERE_BUSY) {
         FAIL(error, "The machine is in the middle of something. Wait for it to finish, or clear "
                     "the line you started in the terminal, then try again.");

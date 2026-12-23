@@ -79,8 +79,18 @@ in seconds after being missed by every other check.
 | File | What it is |
 |---|---|
 | `main.c` | The whole GTK window, the worker thread, settings |
-| `link.c`, `link.h` | The serial port, CP/M commands, XMODEM. Knows nothing about GTK widgets |
-| `tests/test_link.c` | Unit checks for the pure parts of `link.c` |
+| `link.c`, `link.h` | The serial port, CP/M commands, XMODEM. Knows nothing about GTK |
+| `web.c`, `web.h` | Reading a web page listing, fetching a file. Knows nothing about GTK or the port |
+| `arc.c`, `arc.h` | Opening an archive into a folder. Knows nothing about GTK, the port or the network |
+| `tests/test_link.c` | Pure parts of `link.c`. Needs no machine |
+| `tests/test_web.c` | Pure parts of `web.c`. Needs no network |
+| `tests/test_arc.c` | Pure parts of `arc.c`. Needs no archive |
+
+John has the machine on the bench and tests against real hardware. When a
+question is about what the machine does, the answer is in his RomWBW checkout
+or in `BUILD_NOTES.md`, not in general knowledge about CP/M. Most of what this
+program gets right came from reading `romldr.asm`; the things it got wrong came
+from assuming.
 
 RomWBW's own source is the reference for anything the machine prints. John's
 build is checked out at

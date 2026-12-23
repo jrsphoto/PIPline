@@ -18,9 +18,61 @@ Needs `gtk4`, `vte-2.91-gtk4`, `libsoup-3.0` and `libarchive` from pkg-config. `
 `glib-compile-resources` from `pipline.gresource.xml`; do not edit it, and do not
 commit it (`.gitignore` covers it, along with `*.o` and `pipline`).
 
-Always run `make` and `make check` before claiming a change works. The GUI
-cannot be exercised without a machine attached, so anything testable belongs in
-`link.c` behind a pure function, with a case in `tests/test_link.c`.
+Always run `make` and `make check` before claiming a change works. Anything
+testable belongs behind a pure function with a case in `tests/`, because the
+rest cannot be reached without the machine.
+
+### Seeing the program run
+
+**You cannot see the window.** Screenshot tools do not capture from Xvfb here,
+and several attempts to work round that produced blank images. The window is
+John's eyes, not yours: for anything about layout, spacing, wording in place or
+whether a control reads well, ask him to run it and send a picture. He does,
+and that is how most of this project's real bugs were found.
+
+What you *can* check, and should, after any change to `main.c`:
+
+```
+Xvfb :99 -screen 0 1300x950x24 >/dev/null 2>&1 &
+sleep 2
+DISPLAY=:99 XDG_CONFIG_HOME=<scratch>/config XDG_STATE_HOME=<scratch>/state \
+    dbus-run-session -- ./pipline --no-connect >log 2>&1 &
+sleep 7
+pgrep -x pipline >/dev/null && echo up || echo "exited early"
+pkill -9 -x pipline; sleep 1; pkill -9 -x Xvfb
+grep -iE 'critical|assertion' log | grep -v atspi      # expect none
+```
+
+Four things that will waste your time otherwise:
+
+* **Always point XDG_CONFIG_HOME at a scratch directory.** Otherwise a test run
+  overwrites John's real settings on close.
+* **`dbus-run-session` is required.** PIPLine is a single-instance
+  `GtkApplication`, so without its own bus a second copy hands off to whatever
+  is already running, exits 0, and pops *his* window to the front. That looks
+  like "it exited early" and is not.
+* **Ignore `org.a11y.atspi` criticals.** They are the throwaway bus, not the
+  program.
+* `dbus-run-session` spawns the real process as a child, so `pkill -x pipline`,
+  not the shell's job id. Always confirm with `ps -eo comm` that nothing is left.
+
+Different settings files are the way to reach code you otherwise cannot: a
+panel's kind, the boot list, colours and the pacing are all read at startup, so
+writing a config and starting is a real test of those paths.
+
+### When something crashes or looks memory-shaped
+
+```
+make clean
+make CFLAGS="-O1 -g -std=gnu17 -Wall -Wextra -fsanitize=address,undefined \
+    -fno-omit-frame-pointer $(pkg-config --cflags gtk4 vte-2.91-gtk4 libsoup-3.0 libarchive)" \
+    LDFLAGS="-fsanitize=address,undefined"
+```
+
+Run it as above with `ASAN_OPTIONS=detect_leaks=0`. `coredumpctl debug <pid>
+--debugger=gdb --debugger-arguments="-batch -ex 'bt 25'"` reads a core that
+already happened. A startup crash from a saved settings file was found this way
+in seconds after being missed by every other check.
 
 ## Layout
 
@@ -383,6 +435,34 @@ below them. Written on close by
 gets a control in the Settings window built by `show_look`. That window is
 titled Settings, not Colours and text size, because it also holds the tooltips
 tick, the terminal log tick and the editor box.
+
+## What is left
+
+Nothing in flight; the tree is clean and pushed. From the list John chose from,
+in the order I would take them:
+
+* **Read the CompactFlash card directly.** The card in a PC reader instead of
+  3.6 KB a second over serial, as a fourth `PlaceKind` or a source switch on a
+  panel. The biggest single win and the most work, with real risk to the card,
+  so read-only first. Check whether `cpmtools` already has a diskdef matching
+  his slices before writing any of it; RomWBW ships `Source/Images/diskdefs`.
+* **Edit a CP/M file on the PC.** Fetch, open in the editor, offer to send it
+  back on save. Small now: fetching, editing and sending all exist separately,
+  and `Edit` is already wired for local files only.
+* **Saved commands.** The command box has history but no pinned list. Would
+  make `J:FORTH` one click.
+* **Fuzix files.** Booting to it works, `bootdev:` answer and all. Listing and
+  copying do not, and what is possible depends on which tools are on his image,
+  which should be looked at before promising anything.
+* **Mark what differs** between two panels. Only size can be compared: CP/M 2.2
+  keeps no dates, so it means missing and different-size, never newer.
+
+Measurements rather than features, both needing him at the machine: whether the
+console tolerates more than 115200, and whether RomWBW's `XM` accepts 1K
+blocks. Either would speed every transfer with no visible change.
+
+`WSKEYS` on his machine already solves the WordStar arrow keys, so that idea off
+the original list is moot.
 
 ## Style
 

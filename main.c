@@ -1978,22 +1978,27 @@ static void takeover_clicked(void) { type_bytes("  ", 2); }
  */
 static BootItem *boot_from_string(const char *text)
 {
+    /*
+     * Settings written before leave and monitor existed have three fields, so
+     * the count is measured, not assumed. g_strsplit gives back only the parts
+     * it found, and reading one past them is reading off the end.
+     */
     char **part = g_strsplit(text, "|", 5);
+    guint n = g_strv_length(part);
     BootItem *b = NULL;
-    if (part[0] && *part[0]) {
+    if (n && *part[0]) {
         b = boot_item_new();
         if (strchr(part[0], '.'))
             sscanf(part[0], "%d.%d", &b->unit, &b->slice);
         else
             b->key = g_ascii_toupper(part[0][0]);
-        if (part[1] && *part[1])
+        if (n > 1 && *part[1])
             b->name = g_strdup(part[1]);
-        if (part[2] && *part[2])
+        if (n > 2 && *part[2])
             b->answer = g_strdup(part[2]);
-        /* Older settings stop here, which is why the count is not checked. */
-        if (part[3] && *part[3])
+        if (n > 3 && *part[3])
             b->leave = g_strdup(part[3]);
-        b->monitor = part[4] && *part[4] == 'm';
+        b->monitor = n > 4 && *part[4] == 'm';
     }
     g_strfreev(part);
     return b;

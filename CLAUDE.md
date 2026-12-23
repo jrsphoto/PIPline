@@ -480,7 +480,19 @@ tick, the terminal log tick and the editor box.
 ## What is left
 
 Nothing in flight; the tree is clean. Editing a CP/M file is done and tested on
-the machine. From the list John chose from, in the order I would take them:
+the machine. Reading the card is done and wired up: John has had it open on the
+real card, listing slices, and the chooser showing only the six in use is the
+last thing in and the one he has not seen yet.
+
+Still unproven on the real card, as against the card image: **copying off it**,
+to this PC or onto a drive, and View, Type the file in and Unpack from a card
+panel. All of those go through the same `card_fetch_async`, which matches
+`cpmcp` byte for byte on eleven files, so the reading is sound; what has not
+been watched is the window end of it. Worth doing first, and worth comparing one
+file fetched off the card against the same file fetched over the serial port,
+which should be identical.
+
+From the list John chose from, in the order I would take them:
 
 * **Writing to the card.** Reading is done and wired up. Writing is a separate
   decision and has not been taken: it would mean a second, writing helper, or

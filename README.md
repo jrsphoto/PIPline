@@ -193,9 +193,11 @@ port comes back at once, and so does a copy.
   a dump of a card instead, which needs no password at all. The card you used
   last stays in the list, so an image can be picked again without hunting for
   it. **Refresh** looks for a card again after you put one in.
-* The slice chooser holds every slice the card has room for. These are the same
-  slices the machine letters as drives when it boots. A slice that was never
-  used has no CP/M directory, and PIPLine says so rather than showing nothing.
+* The slice chooser holds the slices that have a CP/M directory on them, not
+  every slice the card has room for. Yours has room for 64 and six are in use.
+  These are the same slices the machine letters as drives when it boots. A
+  slice cleared with `CLRDIR` but still empty does appear, since it is ready to
+  use; one that was never used at all does not.
 * The Notes column shows the user area, which the serial port cannot see at all:
   a job over the port runs in whichever user area the machine happens to be in.
   A file copied out of user 3 is named `u3-NAME` on this PC, because two user

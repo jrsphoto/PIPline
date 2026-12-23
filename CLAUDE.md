@@ -226,6 +226,31 @@ slices in use have **no** unreadable entries at all, and all fifty-eight never
 formatted have over a thousand each out of 1024. The rule is an eighth, which
 sits far from both and still allows a real directory with a little damage.
 
+### Which slices the chooser offers
+
+Only the ones that have a CP/M directory. The card has room for 64 and six are
+in use, and offering all 64 said nothing about which was which. John chose this
+out of four, knowing it means an unused slice cannot be looked at.
+
+`survey` reads every directory when the card is opened and `card_used_slices`
+hands back the list. The test is whether there is a **directory**, not whether
+there are files, so a slice just cleared with `CLRDIR` stays in the list rather
+than disappearing. The chooser's row number is therefore not the slice number,
+and both ways round go through `card_used_slices`.
+
+Two things keep that read bounded:
+
+* `card_layout` caps the slice count at **256**, because RomWBW keeps a slice
+  number in one byte: `SLICE_SLICE` in `Source/HBIOS/hbios.asm` is a `.DB`. A
+  slice past 255 cannot be reached from the machine, so reading one buys
+  nothing. Without the cap a large removable drive opened by mistake would read
+  as tens of thousands of slices and survey for minutes. A test pins a
+  terabyte to 256.
+* The survey checks the `GCancellable` each turn, so Cancel reaches it.
+
+Measured: opening the 900 MB card image, survey included, takes 3 ms. The same
+on the card itself is 2 MB of reads over USB and has not been timed.
+
 ### Whole records
 
 A fetched file is `records * 128` bytes. CP/M stores no byte length, so the

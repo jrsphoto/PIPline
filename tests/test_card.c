@@ -71,6 +71,15 @@ static void test_layout(void)
     g_assert_cmpuint(l.span, ==, 40960ULL * 512);
     g_assert_cmpuint(l.slices, ==, 2);
 
+    /*
+     * A big drive opened by mistake. RomWBW keeps a slice number in one byte,
+     * so nothing past 255 can be reached from the machine and there is no point
+     * reading it: a terabyte must not become a hundred thousand slices.
+     */
+    memset(s, 0, sizeof s);
+    g_assert_true(card_layout(s, sizeof s, 1000ULL * 1000 * 1000 * 1000, &l));
+    g_assert_cmpuint(l.slices, ==, 256);
+
     /* Too little to read. */
     g_assert_false(card_layout(s, 100, 1024, &l));
 }

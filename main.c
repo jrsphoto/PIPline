@@ -3325,21 +3325,35 @@ static void card_relist(Side *s)
     card_list_async(app.card, s->slice, card_listed, s);
 }
 
-/* The slice chooser holds every slice the card has room for. */
+/*
+ * The chooser holds the slices that have a CP/M directory, not every slice the
+ * card has room for. This card has room for 64 and six are in use, and offering
+ * all 64 said nothing about which was which.
+ *
+ * The row number is therefore not the slice number, so both ways round go
+ * through card_used_slices.
+ */
 static void card_fill_slices(Side *s)
 {
-    guint32 n = app.card ? card_get_layout(app.card)->slices : 0;
+    const GArray *used = app.card ? card_used_slices(app.card) : NULL;
     GtkStringList *list = gtk_string_list_new(NULL);
-    for (guint32 i = 0; i < n; i++) {
-        char *label = g_strdup_printf("Slice %u", i);
+    int at = -1;
+    for (guint i = 0; used && i < used->len; i++) {
+        guint32 which = g_array_index(used, guint32, i);
+        char *label = g_strdup_printf("Slice %u", which);
         gtk_string_list_append(list, label);
+        if (which == s->slice)
+            at = (int)i;
         g_free(label);
+    }
+    /* The slice last looked at may not be one of them, so fall back to the first. */
+    if (at < 0 && used && used->len) {
+        at = 0;
+        s->slice = g_array_index(used, guint32, 0);
     }
     s->filling = TRUE;
     gtk_drop_down_set_model(s->slice_pick, G_LIST_MODEL(list));
-    if (s->slice >= n)
-        s->slice = 0;
-    gtk_drop_down_set_selected(s->slice_pick, n ? s->slice : GTK_INVALID_LIST_POSITION);
+    gtk_drop_down_set_selected(s->slice_pick, at >= 0 ? (guint)at : GTK_INVALID_LIST_POSITION);
     s->filling = FALSE;
     g_object_unref(list);
 }
@@ -3357,9 +3371,11 @@ static void card_opened(Card *c, GError *e, gpointer user)
     g_free(app.card_path);
     app.card_path = g_strdup(card_path(c));
     const CardLayout *l = card_get_layout(c);
+    const GArray *used = card_used_slices(c);
     char *size = g_format_size(card_size(c));
-    char *text = g_strdup_printf("%s, %s, %u slices of %s", card_path(c), size,
-                                 l->slices, l->kind == CARD_HD1K ? "8 MB" : "8.125 MB");
+    char *text = g_strdup_printf("%s, %s. %u slice%s in use, of %u the card has room for.",
+                                 card_path(c), size, used->len, used->len == 1 ? "" : "s",
+                                 l->slices);
     set_busy(FALSE, text);
     g_free(text);
     g_free(size);
@@ -3488,9 +3504,10 @@ static void card_slice_chosen(GObject *o, GParamSpec *ps, gpointer user)
     if (s->filling || app.busy)
         return;
     guint at = gtk_drop_down_get_selected(s->slice_pick);
-    if (at == GTK_INVALID_LIST_POSITION)
+    const GArray *used = app.card ? card_used_slices(app.card) : NULL;
+    if (!used || at >= used->len)
         return;
-    s->slice = at;
+    s->slice = g_array_index(used, guint32, at);
     card_relist(s);
 }
 

@@ -104,6 +104,17 @@ const CardLayout *card_get_layout(Card *c);
 void card_close(Card *c);
 
 /*
+ * Which slices hold a CP/M directory, as guint32 slice numbers in order. Worked
+ * out once when the card is opened, by reading every directory on it, so that
+ * the window can offer the slices that are really there rather than all the
+ * room the card has: this card has 64 slices and six in use.
+ *
+ * The test is whether there is a directory, not whether there are files, so a
+ * slice just cleared with CLRDIR stays in the list instead of disappearing.
+ */
+const GArray *card_used_slices(Card *c);
+
+/*
  * All three of these work on a thread of their own and call back in the main
  * loop, the way arc.c does, because a card read is neither the serial port nor
  * the network and the window must not sit still while the password box is up.

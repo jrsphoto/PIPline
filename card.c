@@ -40,6 +40,15 @@ static const Shape shapes[] = {
 #define PART_AT 0x1BE                   /* the four partition entries in the first sector */
 #define PART_CPM 0x2E                   /* RomWBW's own partition type */
 
+/*
+ * RomWBW keeps the slice number in one byte: SLICE_SLICE in
+ * Source/HBIOS/hbios.asm is a .DB. A slice past 255 cannot be reached from the
+ * machine at all, so there is nothing to be gained by reading one, and this
+ * stops a large drive opened by mistake turning into thousands of slices and a
+ * survey that reads for minutes.
+ */
+#define CARD_MAX_SLICES 256
+
 static guint32 le32(const guint8 *p)
 {
     return (guint32)p[0] | ((guint32)p[1] << 8) | ((guint32)p[2] << 16) | ((guint32)p[3] << 24);
@@ -80,6 +89,7 @@ gboolean card_layout(const guint8 *first, gsize n, guint64 size, CardLayout *out
         out->span = foreign && foreign < size ? foreign : size;
     }
     out->slices = (guint32)(out->span / ((guint64)shapes[out->kind].sectors * CARD_SECTOR));
+    out->slices = MIN(out->slices, CARD_MAX_SLICES);
     return TRUE;
 }
 
@@ -249,6 +259,7 @@ struct _Card {
     GMutex lock;
     guint64 size;
     CardLayout layout;
+    GArray *used;                       /* guint32, the slices holding a directory */
     GFileInputStream *file;             /* an image, read as ourselves */
     /* a device, read by pipline-card through pkexec */
     GPid pid;
@@ -260,6 +271,7 @@ const char *card_path(Card *c) { return c->path; }
 guint64 card_size(Card *c) { return c->size; }
 gboolean card_is_device(Card *c) { return c->device; }
 const CardLayout *card_get_layout(Card *c) { return &c->layout; }
+const GArray *card_used_slices(Card *c) { return c->used; }
 
 /* One at a time, like web.c's: a cancelled GCancellable stays cancelled. */
 static GCancellable *stop;
@@ -324,6 +336,7 @@ void card_close(Card *c)
         return;
     card_stop_reader(c);
     g_clear_object(&c->file);
+    g_clear_pointer(&c->used, g_array_unref);
     g_mutex_clear(&c->lock);
     g_free(c->path);
     g_free(c);
@@ -442,6 +455,35 @@ static gboolean start_reader(Card *c, GError **error)
     return TRUE;
 }
 
+/*
+ * Read every directory on the card and note which slices have one. A directory
+ * is 32 KB, so this is 2 MB for a 64 slice card, once, when it is opened. That
+ * buys a slice chooser that offers what is actually on the card.
+ */
+static gboolean survey(Card *c, GCancellable *cancel, GError **error)
+{
+    gsize n = card_dir_size(&c->layout);
+    guint8 *dir = g_malloc(n);
+    c->used = g_array_new(FALSE, FALSE, sizeof(guint32));
+    gboolean ok = TRUE;
+    for (guint32 i = 0; i < c->layout.slices; i++) {
+        if (g_cancellable_is_cancelled(cancel)) {
+            g_set_error(error, CARD_ERROR, CARD_CANCELLED, "Stopped.");
+            ok = FALSE;
+            break;
+        }
+        if (!(ok = read_at(c, card_dir_at(&c->layout, i), dir, n, error)))
+            break;
+        guint junk = 0;
+        GPtrArray *files = card_parse_dir(dir, n, &junk);
+        g_ptr_array_unref(files);
+        if (card_dir_is_cpm(n, junk))
+            g_array_append_val(c->used, i);
+    }
+    g_free(dir);
+    return ok;
+}
+
 /* --- open --------------------------------------------------------------- */
 
 typedef struct {
@@ -451,7 +493,7 @@ typedef struct {
     gpointer user;
 } OpenJob;
 
-static Card *open_card(const char *path, GError **error)
+static Card *open_card(const char *path, GCancellable *cancel, GError **error)
 {
     Card *c = g_new0(Card, 1);
     c->path = g_strdup(path);
@@ -493,7 +535,19 @@ static Card *open_card(const char *path, GError **error)
     card_layout(first, sizeof first, c->size, &c->layout);
     if (!c->layout.slices) {
         g_set_error(error, CARD_ERROR, CARD_FAILED,
-                    "There are no CP/M slices on %s. It may not be a RomWBW card.", path);
+                    "There is no room for a CP/M slice on %s. It may not be a RomWBW card.",
+                    path);
+        card_close(c);
+        return NULL;
+    }
+    if (!survey(c, cancel, error)) {
+        card_close(c);
+        return NULL;
+    }
+    if (!c->used->len) {
+        g_set_error(error, CARD_ERROR, CARD_FAILED,
+                    "No slice on %s has a CP/M directory. It may not be a RomWBW card, or no "
+                    "slice has been through CLRDIR yet.", path);
         card_close(c);
         return NULL;
     }
@@ -504,9 +558,8 @@ static void open_thread(GTask *task, gpointer src, gpointer data, GCancellable *
 {
     OpenJob *j = data;
     (void)src;
-    (void)cancel;
     GError *e = NULL;
-    j->card = open_card(j->path, &e);
+    j->card = open_card(j->path, cancel, &e);
     if (e)
         g_task_return_error(task, e);
     else

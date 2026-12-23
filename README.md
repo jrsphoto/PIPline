@@ -136,8 +136,9 @@ You can see each CP/M command in the terminal as PIPLine types it.
     BASIC says nothing when it stores a numbered line, so those wait instead.
     **Wait after each line** in Settings is how long, 250 milliseconds to start
     with. Most lines of a Forth definition pay it, so it is what decides how
-    long a file takes. Lower it if you are impatient; raise it if lines start
-    arriving damaged.
+    long a file takes. The 250 is sized for a slow machine. On an 18.432 MHz
+    Z180, DX-Forth under ZPM3 takes 50 without trouble, so try lowering it. A
+    slower CPU needs more: raise it again if lines start arriving damaged.
   * It stops at the first line the machine refuses, and says which line it was
     and what the machine said. It knows the wording of the ROM Forth, Nascom
     BASIC and Tasty BASIC. If yours is something else, put what it says into

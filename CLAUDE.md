@@ -281,6 +281,27 @@ archive has one.
 is no standard Linux tool, its members are often squeezed or crunched, and
 RomWBW's ROM disk already carries `NULU`, which opens one on the machine.
 
+## Machines that are not this one
+
+Most of what is hard-coded comes from `romldr.asm` and so holds for any RomWBW
+build. Three things do not, and all three take a built-in default that the
+settings can override. The defaults live in `link.c`; the overrides arrive
+through `link_set_program` and `link_set_refusals`, pushed by `send_rules` as a
+job so the worker thread does the writing.
+
+| What varies | Default | Overridden by |
+|---|---|---|
+| How to leave a ROM program | `leaves[]` | a boot entry's `leave` |
+| Whether a program's prompt reads as CP/M | the name being `Monitor` | a boot entry's `monitor` |
+| How a Forth or BASIC refuses a line | `WRONG_*` | `[machine] refusals`, added to, not replacing |
+
+`link_classify` and `link_line_wrong` stay pure by taking the answers as
+arguments, so the tests keep working without a `Link`.
+
+Boot entries are saved as `command|name|answer|leave|monitor`. Settings written
+before the last two fields existed still parse, which is why the field count is
+not checked.
+
 ## Threads
 
 Two, and only two.

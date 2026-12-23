@@ -386,6 +386,7 @@ static GtkWidget *button(const char *label, const char *tip, GCallback clicked);
 static void set_url(Side *s, const char *url);
 static void open_in_editor(Row *r);
 static void unpack_row(Side *s, Row *r);
+static void send_rules(void);
 static void unpack_clicked(void);
 static void web_busy(gboolean on, const char *message);
 static void show_place(Side *s, PlaceKind want);
@@ -1970,7 +1971,7 @@ static void takeover_clicked(void) { type_bytes("  ", 2); }
  */
 static BootItem *boot_from_string(const char *text)
 {
-    char **part = g_strsplit(text, "|", 3);
+    char **part = g_strsplit(text, "|", 5);
     BootItem *b = NULL;
     if (part[0] && *part[0]) {
         b = boot_item_new();
@@ -1982,6 +1983,10 @@ static BootItem *boot_from_string(const char *text)
             b->name = g_strdup(part[1]);
         if (part[2] && *part[2])
             b->answer = g_strdup(part[2]);
+        /* Older settings stop here, which is why the count is not checked. */
+        if (part[3] && *part[3])
+            b->leave = g_strdup(part[3]);
+        b->monitor = part[4] && *part[4] == 'm';
     }
     g_strfreev(part);
     return b;
@@ -1990,8 +1995,9 @@ static BootItem *boot_from_string(const char *text)
 static char *boot_to_string(const BootItem *b)
 {
     char *cmd = boot_item_command(b);
-    char *out = g_strdup_printf("%s|%s|%s", cmd, b->name ? b->name : "",
-                                b->answer ? b->answer : "");
+    char *out = g_strdup_printf("%s|%s|%s|%s|%s", cmd, b->name ? b->name : "",
+                                b->answer ? b->answer : "", b->leave ? b->leave : "",
+                                b->monitor ? "m" : "");
     g_free(cmd);
     return out;
 }
@@ -2081,6 +2087,7 @@ static void done_boot_look(Job *j)
     }
     save_boot_list();
     show_boot_list();
+    send_rules();
     if (added) {
         char *text = g_strdup_printf(added == 1 ? "Added %d thing the machine can start."
                                                 : "Added %d things the machine can start.", added);
@@ -2146,7 +2153,7 @@ static void boot_clicked(void)
 
 typedef struct {
     GMainLoop *loop;
-    GtkWidget *cmd, *name, *answer;
+    GtkWidget *cmd, *name, *answer, *leave, *monitor;
     BootItem *made;
 } BootQuestion;
 
@@ -2169,10 +2176,14 @@ static void boot_edit_ok(BootQuestion *q)
     }
     char *name = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(q->name))));
     char *answer = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(q->answer))));
+    char *leave = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(q->leave))));
     b->name = *name ? g_strdup(name) : NULL;
     b->answer = *answer ? g_strdup(answer) : NULL;
+    b->leave = *leave ? g_strdup(leave) : NULL;
+    b->monitor = gtk_check_button_get_active(GTK_CHECK_BUTTON(q->monitor));
     g_free(name);
     g_free(answer);
+    g_free(leave);
     q->made = b;
     g_free(cmd);
     gtk_window_close(GTK_WINDOW(gtk_widget_get_root(q->cmd)));
@@ -2197,12 +2208,12 @@ static GtkWidget *labelled(GtkWidget *box, const char *title, const char *tip, c
 /* Ask for one boot target, and wait. NULL if cancelled. */
 static BootItem *ask_boot(const BootItem *start)
 {
-    BootQuestion q = { g_main_loop_new(NULL, FALSE), NULL, NULL, NULL, NULL };
+    BootQuestion q = { g_main_loop_new(NULL, FALSE), NULL, NULL, NULL, NULL, NULL, NULL };
     GtkWidget *win = gtk_window_new(), *box = vbox(), *buttons = hbox(), *gap = hbox();
     gtk_window_set_title(GTK_WINDOW(win), start ? "Change a boot choice" : "Add a boot choice");
     gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(app.boot_window));
     gtk_window_set_modal(GTK_WINDOW(win), TRUE);
-    gtk_window_set_default_size(GTK_WINDOW(win), 460, -1);
+    gtk_window_set_default_size(GTK_WINDOW(win), 520, -1);
     gtk_box_set_spacing(GTK_BOX(box), 12);
     gtk_widget_set_margin_start(box, 18);
     gtk_widget_set_margin_end(box, 18);
@@ -2215,10 +2226,21 @@ static BootItem *ask_boot(const BootItem *start)
     q.answer = labelled(box, "Then answer with", "Typed once it starts, for something that asks a "
                         "question. Fuzix asks bootdev:, where the answer is hda3. Leave it empty "
                         "for anything that does not ask.", start ? start->answer : NULL);
+    q.leave = labelled(box, "Leave it by typing", "What gets typed to come back to the Boot "
+                       "prompt. PIPLine already knows the ones in a stock RomWBW: bye for Forth, "
+                       "BYE for a BASIC, B in the Monitor. Fill this in for anything else.",
+                       start ? start->leave : NULL);
+    q.monitor = gtk_check_button_new_with_label("Its prompt looks like a CP/M prompt");
+    set_tip(q.monitor, "A monitor often shows something ending in >, which reads as a CP/M "
+                       "prompt. Tick this and PIPLine will not type CP/M commands into it.");
+    if (start)
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(q.monitor), start->monitor);
+    add(box, q.monitor);
     g_free(cmd);
     g_signal_connect_swapped(q.cmd, "activate", G_CALLBACK(boot_edit_ok), &q);
     g_signal_connect_swapped(q.name, "activate", G_CALLBACK(boot_edit_ok), &q);
     g_signal_connect_swapped(q.answer, "activate", G_CALLBACK(boot_edit_ok), &q);
+    g_signal_connect_swapped(q.leave, "activate", G_CALLBACK(boot_edit_ok), &q);
     GtkWidget *cancel = gtk_button_new_with_label("Cancel");
     GtkWidget *ok = gtk_button_new_with_label(start ? "Change it" : "Add it");
     gtk_widget_add_css_class(ok, "suggested-action");
@@ -2280,6 +2302,7 @@ static void boot_changed(void)
 {
     save_boot_list();
     show_boot_list();
+    send_rules();
 }
 
 static void boot_add(void)
@@ -3174,6 +3197,7 @@ static gboolean deliver(gpointer data)
     case MSG_CONNECTED:
         app.connected = TRUE;
         log_session(app.worker->port);
+        send_rules();
         gtk_widget_grab_focus(app.term);
         read_drives(cpm_panel(), TRUE);
         break;
@@ -3635,6 +3659,50 @@ static void remember(const char *text)
     fill_past();
 }
 
+/*
+ * Tell the link what this machine is like: how to leave each ROM program, which
+ * of them has a prompt that reads as CP/M, and any wording its Forth or BASIC
+ * refuses a line with. It runs as a job so the worker thread does the writing.
+ */
+static void run_rules(Job *j, Link *l)
+{
+    link_forget_programs(l);
+    for (guint i = 0; j->found && i < j->found->len; i++) {
+        BootItem *b = j->found->pdata[i];
+        if (b->name && (b->leave || b->monitor))
+            link_set_program(l, b->name, b->leave, b->monitor);
+    }
+    link_set_refusals(l, (const char *const *)j->items->pdata);
+}
+
+static void done_rules(Job *j) { (void)j; }
+
+/* Whenever they change, and once on connecting. */
+static void send_rules(void)
+{
+    if (!app.worker)
+        return;
+    Job *j = job_new(run_rules, done_rules);
+    j->found = g_ptr_array_new_with_free_func((GDestroyNotify)boot_item_free);
+    for (guint i = 0; app.boot_list && i < app.boot_list->len; i++)
+        g_ptr_array_add(j->found, boot_item_copy(app.boot_list->pdata[i]));
+    /* A NULL-ended list, which is what link_set_refusals wants. */
+    j->items = g_ptr_array_new_with_free_func(g_free);
+    char *words = g_key_file_get_string(app.settings, "machine", "refusals", NULL);
+    char **split = words ? g_strsplit(words, ",", -1) : NULL;
+    for (char **p = split; p && *p; p++) {
+        char *one = g_strstrip(g_strdup(*p));
+        if (*one)
+            g_ptr_array_add(j->items, one);
+        else
+            g_free(one);
+    }
+    g_strfreev(split);
+    g_free(words);
+    g_ptr_array_add(j->items, NULL);
+    g_async_queue_push(app.worker->jobs, j);
+}
+
 static void run_cmd(Job *j, Link *l)
 {
     char *out = link_run(l, j->line, &j->came_back, &j->error);
@@ -3971,6 +4039,15 @@ static void editor_changed(GtkEditable *e)
     g_free(text);
 }
 
+/* Words this machine's own Forth or BASIC answers with when a line is wrong. */
+static void refusals_changed(GtkEditable *e)
+{
+    char *text = g_strstrip(g_strdup(gtk_editable_get_text(e)));
+    g_key_file_set_string(app.settings, "machine", "refusals", text);
+    g_free(text);
+    send_rules();
+}
+
 static void tips_toggled(GtkCheckButton *b)
 {
     show_tips(gtk_check_button_get_active(b));
@@ -4057,6 +4134,20 @@ static void show_look(void)
                     "goes after it. Leave it empty to let the desktop choose.");
     g_signal_connect(editor, "changed", G_CALLBACK(editor_changed), NULL);
     gtk_grid_attach(GTK_GRID(grid), editor, 1, 8, 3, 1);
+
+    GtkWidget *rw = gtk_label_new("Refused lines");
+    gtk_label_set_xalign(GTK_LABEL(rw), 0);
+    gtk_grid_attach(GTK_GRID(grid), rw, 0, 9, 1, 1);
+    GtkWidget *refusals = gtk_entry_new();
+    char *saved = g_key_file_get_string(app.settings, "machine", "refusals", NULL);
+    gtk_editable_set_text(GTK_EDITABLE(refusals), saved ? saved : "");
+    g_free(saved);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(refusals), "only for an unusual Forth or BASIC");
+    set_tip(refusals, "What your Forth or BASIC says when it will not take a line, separated by "
+                      "commas. Type the file in stops when it sees one. PIPLine already knows "
+                      "what the ROM's own Forth and BASICs say; this is for anything else.");
+    g_signal_connect(refusals, "changed", G_CALLBACK(refusals_changed), NULL);
+    gtk_grid_attach(GTK_GRID(grid), refusals, 1, 9, 3, 1);
 
     GtkWidget *buttons = hbox(), *gap = hbox();
     gtk_widget_set_hexpand(gap, TRUE);

@@ -58,6 +58,8 @@ typedef struct {
     int unit, slice;            /* used when key is 0 */
     char *name;                 /* what to show: "Monitor", "ZPM3" */
     char *answer;               /* typed after it starts, for Fuzix's bootdev: */
+    char *leave;                /* typed to get out of it, when the built-in guess is wrong */
+    gboolean monitor;           /* its prompt looks like a CP/M one but is not */
     gboolean offer;             /* FALSE for loader keys that must not go on a button */
 } BootItem;
 
@@ -68,12 +70,13 @@ GBytes *link_to_cpm_text(GBytes *data);
 GBytes *link_from_cpm_text(GBytes *data);
 gboolean link_ends_in_prompt(const char *text);
 GPtrArray *link_parse_files(const char *stat_output, char letter);
-Where link_classify(const char *screen, const char *app);
+Where link_classify(const char *screen, const char *app, gboolean app_is_monitor);
 char *link_where_text(Where w, const char *app);
 GPtrArray *link_parse_boot_help(const char *help_output);
 GPtrArray *link_parse_slices(const char *slice_output);
-gboolean link_line_wrong(const char *said);     /* a line Forth or BASIC refused */
-const char *link_leave_text(const char *app);   /* what leaves a ROM app, or NULL */
+/* A line Forth or BASIC refused. extra holds anything the user added, or NULL. */
+gboolean link_line_wrong(const char *said, const char *const *extra);
+const char *link_leave_default(const char *app);    /* the built-in guess, or NULL */
 
 BootItem *boot_item_new(void);
 BootItem *boot_item_copy(const BootItem *b);
@@ -115,6 +118,16 @@ gboolean link_boot_go(Link *l, const BootItem *b, GError **error);
  * can be answered in the terminal.
  */
 void link_set_keys(Link *l, LinkKeys keys, gpointer user);
+
+/*
+ * What the window knows about this machine, which another machine will not
+ * share: how to leave a ROM program, which of them has a prompt that looks like
+ * CP/M, and any wording its Forth or BASIC uses to refuse a line. The built-in
+ * answers cover a stock RomWBW; these override and extend them.
+ */
+void link_set_program(Link *l, const char *app, const char *leave, gboolean monitor);
+void link_set_refusals(Link *l, const char *const *words);
+void link_forget_programs(Link *l);
 char *link_run(Link *l, const char *text, gboolean *came_back, GError **error);
 
 /*

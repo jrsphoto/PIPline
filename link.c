@@ -40,10 +40,24 @@ struct Link {
     GString *tail;              /* the last characters the machine sent */
     GString *watch;             /* the same, for noticing what the loader started */
     char *app;                  /* ROM application the loader last said it started */
+    GHashTable *programs;       /* name -> Program, what the window was told about this machine */
+    char **refusals;            /* extra wording its Forth or BASIC uses to refuse a line */
     GPtrArray *drives;
     char rom;                   /* letter of the ROM disk */
     gboolean stale;             /* the drive letters must be read again */
 };
+
+typedef struct {
+    char *leave;                /* typed to get out of it */
+    gboolean monitor;           /* its prompt looks like a CP/M one but is not */
+} Program;
+
+static void program_free(Program *p)
+{
+    if (p)
+        g_free(p->leave);
+    g_free(p);
+}
 
 G_DEFINE_QUARK(link-error-quark, link_error)
 
@@ -188,6 +202,8 @@ Link *link_open(const char *port, LinkText on_text, gpointer user, GError **erro
     l->user = user;
     l->tail = g_string_new(NULL);
     l->watch = g_string_new(NULL);
+    l->programs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                        (GDestroyNotify)program_free);
     l->stale = TRUE;
     return l;
 }
@@ -200,6 +216,8 @@ void link_close(Link *l)
     g_string_free(l->tail, TRUE);
     g_string_free(l->watch, TRUE);
     g_free(l->app);
+    g_clear_pointer(&l->programs, g_hash_table_unref);
+    g_strfreev(l->refusals);
     g_clear_pointer(&l->drives, g_ptr_array_unref);
     g_free(l->dead);
     g_free(l);
@@ -213,6 +231,29 @@ void link_set_keys(Link *l, LinkKeys keys, gpointer user)
 {
     l->keys = keys;
     l->keys_user = user;
+}
+
+void link_set_program(Link *l, const char *app, const char *leave, gboolean monitor)
+{
+    if (!app || !*app)
+        return;
+    Program *p = g_new0(Program, 1);
+    p->leave = leave && *leave ? g_strdup(leave) : NULL;
+    p->monitor = monitor;
+    g_hash_table_insert(l->programs, g_strdup(app), p);
+}
+
+void link_forget_programs(Link *l) { g_hash_table_remove_all(l->programs); }
+
+void link_set_refusals(Link *l, const char *const *words)
+{
+    g_strfreev(l->refusals);
+    l->refusals = words ? g_strdupv((char **)words) : NULL;
+}
+
+static Program *program_for(Link *l, const char *app)
+{
+    return app ? g_hash_table_lookup(l->programs, app) : NULL;
 }
 
 static void die(Link *l, const char *why)
@@ -462,7 +503,7 @@ static gboolean app_is_cpm(const char *app)
     return app && (!strcmp(app, "CP/M 2.2") || !strcmp(app, "Z-System"));
 }
 
-Where link_classify(const char *screen, const char *app)
+Where link_classify(const char *screen, const char *app, gboolean app_is_monitor)
 {
     if (matches(BOOT_PROMPT, screen))
         return WHERE_BOOT;
@@ -470,7 +511,9 @@ Where link_classify(const char *screen, const char *app)
     if (matches("(?:^|[\\r\\n])bootdev:\\s*$", screen))
         return WHERE_BOOTDEV;
     if (app && !app_is_cpm(app)) {
-        if (!strcmp(app, "Monitor") && matches(MON_PROMPT, screen))
+        /* A monitor's prompt can read as a CP/M one, so it has to be named as
+         * a monitor before the shape is trusted. */
+        if (app_is_monitor && matches(MON_PROMPT, screen))
             return WHERE_MONITOR;
         return WHERE_APP;
     }
@@ -511,6 +554,8 @@ static const char no_button[] = "IWXNRDS";
  * device list prints again, and the console can move to a video card on the
  * way. The wait below sends the two spaces that ask for it back.
  */
+/* The stock RomWBW answers. A machine with something else in its ROM says so
+ * in its settings, and link_set_program puts that in front of these. */
 static const struct { const char *app, *leave; } leaves[] = {
     { "Monitor",     "B"   },
     { "Forth",       "bye" },
@@ -518,12 +563,19 @@ static const struct { const char *app, *leave; } leaves[] = {
     { "Tasty BASIC", "BYE" },
 };
 
-const char *link_leave_text(const char *app)
+const char *link_leave_default(const char *app)
 {
     for (gsize i = 0; app && i < G_N_ELEMENTS(leaves); i++)
         if (!strcmp(app, leaves[i].app))
             return leaves[i].leave;
     return NULL;
+}
+
+/* What this machine was told, falling back on the built-in answer. */
+static const char *leave_text(Link *l, const char *app)
+{
+    Program *p = program_for(l, app);
+    return p && p->leave ? p->leave : link_leave_default(app);
 }
 
 BootItem *boot_item_new(void)
@@ -539,6 +591,7 @@ BootItem *boot_item_copy(const BootItem *b)
     *n = *b;
     n->name = g_strdup(b->name);
     n->answer = g_strdup(b->answer);
+    n->leave = g_strdup(b->leave);
     return n;
 }
 
@@ -547,6 +600,7 @@ void boot_item_free(BootItem *b)
     if (b) {
         g_free(b->name);
         g_free(b->answer);
+        g_free(b->leave);
     }
     g_free(b);
 }
@@ -751,7 +805,10 @@ gboolean link_at_prompt(Link *l)
 Where link_where(Link *l)
 {
     char *t = screen_tail(l, NULL);
-    Where w = link_classify(t, l->app);
+    Program *p = program_for(l, l->app);
+    /* Monitor is what RomWBW's own calls itself. Any other is named in settings. */
+    gboolean mon = p ? p->monitor : (l->app && !strcmp(l->app, "Monitor"));
+    Where w = link_classify(t, l->app, mon);
     g_free(t);
     return w;
 }
@@ -1510,7 +1567,7 @@ gboolean link_to_boot(Link *l, GError **error)
     char *text = NULL;
     if (w == WHERE_MONITOR || w == WHERE_APP) {
         /* A ROM program has no CP/M prompt, so REBOOT cannot be run from it. */
-        const char *leave = link_leave_text(l->app);
+        const char *leave = leave_text(l, l->app);
         if (!leave) {
             FAIL(error, "PIPLine does not know how to leave %s. Get the machine to its Boot "
                         "prompt in the terminal, then press Boot again.",
@@ -1718,8 +1775,14 @@ char *link_run(Link *l, const char *text, gboolean *came_back, GError **error)
  */
 #define WRONG_WORD "(?:^|[\\r\\n ])\\S*\\?[\\r\\n]"
 
-gboolean link_line_wrong(const char *said)
+gboolean link_line_wrong(const char *said, const char *const *extra)
 {
+    /* Anything the user said their own Forth or BASIC answers with. Added to
+     * the built-in rules rather than replacing them, so this cannot make the
+     * careful cases below worse. */
+    for (gsize i = 0; extra && extra[i]; i++)
+        if (*extra[i] && strstr(said, extra[i]))
+            return TRUE;
     /* A named error wins outright: BASIC prints one and then says Ok again. */
     if (matches(WRONG_BASIC, said) || matches(WRONG_SORRY, said))
         return TRUE;
@@ -1805,7 +1868,7 @@ gboolean link_type_file(Link *l, GBytes *text, LinkProgress progress, gpointer u
             ok = FALSE;
             break;
         }
-        if (link_line_wrong(said)) {
+        if (link_line_wrong(said, (const char *const *)l->refusals)) {
             FAIL(error, "Line %u stopped it:\n\n    %s\n\nThe machine said:%s",
                  i + 1, line, g_strchomp(said));
             ok = FALSE;

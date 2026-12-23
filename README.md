@@ -127,8 +127,10 @@ You can see each CP/M command in the terminal as PIPLine types it.
     almost no room to hold what arrives.
   * It stops at the first line the machine refuses, and says which line it was
     and what the machine said. It knows the wording of the ROM Forth, Nascom
-    BASIC and Tasty BASIC. It cannot tell an `ABORT"` message, or a program's
-    own output, from ordinary text.
+    BASIC and Tasty BASIC. If yours is something else, put what it says into
+    **Refused lines** in Settings, separated by commas. Those are added to what
+    PIPLine already knows rather than replacing it. It cannot tell an `ABORT"`
+    message, or a program's own output, from ordinary text.
   * Tabs become single spaces, because Forth splits words on spaces only and a
     tab would become part of a word. A tab inside a string is changed with them.
 * **View**, **Rename**, **Delete** and **New folder** in the middle work on
@@ -188,6 +190,14 @@ You can see each CP/M command in the terminal as PIPLine types it.
     the answer, `hda3`, in the **Then answer with** box.
   * Slices with no label of their own come in with no name. `SLABEL` on the
     machine sets a real label if you want one.
+  * **Leave it by typing** says how to come back to the Boot prompt from that
+    program. PIPLine already knows the ones in a stock RomWBW, so leave it
+    empty for those: `bye` for Forth, `BYE` for either BASIC, `B` in the
+    Monitor. Fill it in if your ROM holds something else.
+  * **Its prompt looks like a CP/M prompt** is for a monitor. Most show
+    something ending in `>`, which reads as a CP/M prompt, and PIPLine would
+    then type CP/M commands into it. Tick this and it will not. RomWBW's own
+    Monitor is already known about.
   * The loader's `I`, `W` and `X` are left off the button on purpose. `I` moves
     the console to another port and the screen goes dead, `W` writes the
     settings kept in the clock chip, and `X` writes the ROM. You can still type
@@ -212,6 +222,20 @@ You can see each CP/M command in the terminal as PIPLine types it.
   are set.
 * The menus have no keyboard shortcuts, because every key goes to the machine.
   WordStar uses Ctrl+Q, for one.
+
+## Other machines
+
+Most of what PIPLine knows comes from RomWBW's own loader, so it is the same on
+any RomWBW build: the Boot prompt, the `Loading` line, the menu, the slice list
+and the CP/M prompts. The drive letters, the menu and the slice list are read
+from the machine rather than assumed.
+
+Three things do differ from one ROM to another, and all three can be set without
+rebuilding. How to leave a ROM program, and whether its prompt reads as a CP/M
+one, are set per program in **Config > Boot choices**. What a Forth or BASIC
+says when it refuses a line is set in **Config > Settings**. The built-in
+answers cover a stock RomWBW, so none of this needs touching unless your ROM
+holds something unusual.
 
 ## What it has been tested on
 

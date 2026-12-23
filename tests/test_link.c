@@ -102,26 +102,26 @@ static void test_stat(void)
 static void test_where(void)
 {
     /* The Boot prompt wins wherever it appears. */
-    g_assert_cmpint(link_classify("\r\nSCZ180 Boot Loader\r\n\r\nBoot [H=Help]: ", NULL),
+    g_assert_cmpint(link_classify("\r\nSCZ180 Boot Loader\r\n\r\nBoot [H=Help]: ", NULL, FALSE),
                     ==, WHERE_BOOT);
     /* A ROM application is forgotten once the loader is back. */
-    g_assert_cmpint(link_classify("\r\nBoot [H=Help]: ", "Forth"), ==, WHERE_BOOT);
+    g_assert_cmpint(link_classify("\r\nBoot [H=Help]: ", "Forth", FALSE), ==, WHERE_BOOT);
 
-    g_assert_cmpint(link_classify("\r\nB>", NULL), ==, WHERE_CPM);
+    g_assert_cmpint(link_classify("\r\nB>", NULL, FALSE), ==, WHERE_CPM);
     /* CP/M 2.2 and Z-System hand over to a CP/M prompt. */
-    g_assert_cmpint(link_classify("\r\nB>", "CP/M 2.2"), ==, WHERE_CPM);
-    g_assert_cmpint(link_classify("\r\nA0>", "Z-System"), ==, WHERE_CPM);
+    g_assert_cmpint(link_classify("\r\nB>", "CP/M 2.2", FALSE), ==, WHERE_CPM);
+    g_assert_cmpint(link_classify("\r\nA0>", "Z-System", FALSE), ==, WHERE_CPM);
 
     /*
      * The Monitor shows the memory bank and '>', so 8E> is also a valid CP/M
      * prompt for user 8 drive E. Only the loader's "Loading Monitor" tells
      * them apart, which is why the app name is passed in.
      */
-    g_assert_cmpint(link_classify("\r\n8E>", "Monitor"), ==, WHERE_MONITOR);
-    g_assert_cmpint(link_classify("\r\n00>", "Monitor"), ==, WHERE_MONITOR);
-    g_assert_cmpint(link_classify("\r\n8E>", NULL), ==, WHERE_CPM);
+    g_assert_cmpint(link_classify("\r\n8E>", "Monitor", TRUE), ==, WHERE_MONITOR);
+    g_assert_cmpint(link_classify("\r\n00>", "Monitor", TRUE), ==, WHERE_MONITOR);
+    g_assert_cmpint(link_classify("\r\n8E>", NULL, FALSE), ==, WHERE_CPM);
 
-    g_assert_cmpint(link_classify("\r\nForth\r\n", "Forth"), ==, WHERE_APP);
+    g_assert_cmpint(link_classify("\r\nForth\r\n", "Forth", FALSE), ==, WHERE_APP);
 
     /*
      * The ok that Forth and both BASICs wait at, which is all that is left when
@@ -129,19 +129,19 @@ static void test_where(void)
      * source prints: CamelForth "ok " lowercase, Nascom BASIC "Ok" then CRLF,
      * Tasty BASIC "OK" then a bare CR.
      */
-    g_assert_cmpint(link_classify("\r\nok ", NULL), ==, WHERE_APP);
-    g_assert_cmpint(link_classify("\r\nOk\r\n", NULL), ==, WHERE_APP);
-    g_assert_cmpint(link_classify("OK\r", NULL), ==, WHERE_APP);
+    g_assert_cmpint(link_classify("\r\nok ", NULL, FALSE), ==, WHERE_APP);
+    g_assert_cmpint(link_classify("\r\nOk\r\n", NULL, FALSE), ==, WHERE_APP);
+    g_assert_cmpint(link_classify("OK\r", NULL, FALSE), ==, WHERE_APP);
 
     /* A dozen RomWBW drivers print OK on the end of a line while booting. Those
      * are not a prompt, and neither is any of the three monitors in the ROM. */
-    g_assert_cmpint(link_classify("\r\nIDE0: SanDisk SDCFB-64 OK\r\n", NULL), ==, WHERE_BUSY);
-    g_assert_cmpint(link_classify("\r\nUnit 0 status OK", NULL), ==, WHERE_BUSY);
-    g_assert_cmpint(link_classify("\r\n8E>", NULL), ==, WHERE_CPM);    /* RomWBW Monitor */
-    g_assert_cmpint(link_classify("\r\n*", NULL), ==, WHERE_BUSY);     /* chip U2's SCM */
-    g_assert_cmpint(link_classify("\r\nbootdev: ", NULL), ==, WHERE_BOOTDEV);
-    g_assert_cmpint(link_classify("", NULL), ==, WHERE_UNKNOWN);
-    g_assert_cmpint(link_classify("\r\nCopying files", NULL), ==, WHERE_BUSY);
+    g_assert_cmpint(link_classify("\r\nIDE0: SanDisk SDCFB-64 OK\r\n", NULL, FALSE), ==, WHERE_BUSY);
+    g_assert_cmpint(link_classify("\r\nUnit 0 status OK", NULL, FALSE), ==, WHERE_BUSY);
+    g_assert_cmpint(link_classify("\r\n8E>", NULL, FALSE), ==, WHERE_CPM);    /* RomWBW Monitor */
+    g_assert_cmpint(link_classify("\r\n*", NULL, FALSE), ==, WHERE_BUSY);     /* chip U2's SCM */
+    g_assert_cmpint(link_classify("\r\nbootdev: ", NULL, FALSE), ==, WHERE_BOOTDEV);
+    g_assert_cmpint(link_classify("", NULL, FALSE), ==, WHERE_UNKNOWN);
+    g_assert_cmpint(link_classify("\r\nCopying files", NULL, FALSE), ==, WHERE_BUSY);
 
     char *text = link_where_text(WHERE_APP, "Tasty BASIC");
     g_assert_cmpstr(text, ==, "Tasty BASIC is running");
@@ -154,33 +154,42 @@ static void test_where(void)
 static void test_leave(void)
 {
     /* Forth's word is lowercase in the ROM, and CamelForth is case sensitive. */
-    g_assert_cmpstr(link_leave_text("Forth"), ==, "bye");
-    g_assert_cmpstr(link_leave_text("BASIC"), ==, "BYE");
-    g_assert_cmpstr(link_leave_text("Tasty BASIC"), ==, "BYE");
-    g_assert_cmpstr(link_leave_text("Monitor"), ==, "B");
+    g_assert_cmpstr(link_leave_default("Forth"), ==, "bye");
+    g_assert_cmpstr(link_leave_default("BASIC"), ==, "BYE");
+    g_assert_cmpstr(link_leave_default("Tasty BASIC"), ==, "BYE");
+    g_assert_cmpstr(link_leave_default("Monitor"), ==, "B");
     /* Nothing is guessed for the rest: the window says so instead. */
-    g_assert_null(link_leave_text("Play a Game"));
-    g_assert_null(link_leave_text("CP/M 2.2"));
-    g_assert_null(link_leave_text(NULL));
+    g_assert_null(link_leave_default("Play a Game"));
+    g_assert_null(link_leave_default("CP/M 2.2"));
+    g_assert_null(link_leave_default(NULL));
 }
 
 static void test_line_wrong(void)
 {
     /* CamelForth types the word it did not know, then '?'. */
-    g_assert_true(link_line_wrong(" SQUARE?\r\n"));
+    g_assert_true(link_line_wrong(" SQUARE?\r\n", NULL));
     /* Nascom BASIC, built here with the long messages, not the two letter codes. */
-    g_assert_true(link_line_wrong("\r\n?Syntax Error\r\nOk\r\n"));
+    g_assert_true(link_line_wrong("\r\n?Syntax Error\r\nOk\r\n", NULL));
     /* Tasty BASIC, all in capitals. */
-    g_assert_true(link_line_wrong("WHAT?\r"));
-    g_assert_true(link_line_wrong("HOW?\r"));
-    g_assert_true(link_line_wrong("SORRY\r"));
+    g_assert_true(link_line_wrong("WHAT?\r", NULL));
+    g_assert_true(link_line_wrong("HOW?\r", NULL));
+    g_assert_true(link_line_wrong("SORRY\r", NULL));
 
     /* A line that went in. Forth says ok, BASIC stores it without a word. */
-    g_assert_false(link_line_wrong(" \r\nok "));
-    g_assert_false(link_line_wrong(""));
-    g_assert_false(link_line_wrong("\r\nOk\r\n"));
+    g_assert_false(link_line_wrong(" \r\nok ", NULL));
+    g_assert_false(link_line_wrong("", NULL));
+    g_assert_false(link_line_wrong("\r\nOk\r\n", NULL));
     /* A question mark inside what the program itself printed is not an error. */
-    g_assert_false(link_line_wrong("\r\nWhat is your name? \r\n"));
+    g_assert_false(link_line_wrong("\r\nWhat is your name? \r\n", NULL));
+
+    /* A Forth or BASIC that is not in the ROM answers however it likes, so the
+     * wording can be added in settings. It is added to the built-in rules, not
+     * put in their place, so the careful cases above still hold. */
+    const char *const mine[] = { "Huh?", "NOT FOUND", NULL };
+    g_assert_true(link_line_wrong("\r\nNOT FOUND\r\n", mine));
+    g_assert_true(link_line_wrong("\r\nHuh?\r\n", mine));
+    g_assert_false(link_line_wrong("\r\nok ", mine));
+    g_assert_true(link_line_wrong(" SQUARE?\r\n", mine));
 }
 
 static const BootItem *find_key(GPtrArray *items, char key)

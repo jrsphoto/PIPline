@@ -10,22 +10,23 @@ it at: a folder on this PC, a web page listing, or a drive on the machine.
 Nothing has to be installed on the CP/M machine. PIPLine uses the tools that are
 already on the RomWBW ROM disk.
 
-It is written in C, with GTK 4 for the window, VTE for the terminal and libsoup
-for reading a web page.
+It is written in C, with GTK 4 for the window, VTE for the terminal, libsoup for
+reading a web page and libarchive for opening a zip.
 
 ## What you need
 
-* Linux with GTK 4.14 or newer, VTE for GTK 4, libsoup 3, and a C compiler
+* Linux with GTK 4.14 or newer, VTE for GTK 4, libsoup 3, libarchive, and a C
+  compiler
 * A RomWBW machine with its console on a serial port, at 115200 baud
 
 On Arch:
 
-    sudo pacman -S --needed base-devel gtk4 vte4 libsoup3
+    sudo pacman -S --needed base-devel gtk4 vte4 libsoup3 libarchive
 
 On Debian or Ubuntu:
 
     sudo apt install build-essential libgtk-4-dev libvte-2.91-gtk4-dev \
-        libsoup-3.0-dev
+        libsoup-3.0-dev libarchive-dev
 
 ## Build it and start it
 
@@ -98,6 +99,18 @@ You can see each CP/M command in the terminal as PIPLine types it.
     because nothing on a page can be changed.
   * A page does not say how big its files are, so the Size column is empty
     until something is fetched.
+* **Unpack**, in the right-click menu, and a double-click on an archive, open it
+  into a folder you choose and then show that folder in the other panel. It
+  works on an archive on a page as well as one on this PC: a page one is
+  fetched first. Zip, tar, gzip, lzh and the other formats libarchive reads all
+  work.
+  * `.LBR`, CP/M's own archive, is deliberately left out. There is no standard
+    tool for it on Linux, and its members are often squeezed or crunched. Your
+    RomWBW ROM disk carries `NULU`, which opens one properly on the machine, so
+    copy the `.LBR` across and open it there.
+  * A name inside an archive is not trusted. Anything absolute, or with `..` in
+    it, is skipped rather than written, so an archive cannot put a file outside
+    the folder you picked.
 * **Type the file in** sends a text file to Forth or a BASIC the way you would
   type it, one line at a time. Nothing is copied and no drive is used, so it
   works with the Forth and the BASICs in the ROM, where there is no disk to
@@ -211,6 +224,7 @@ find out what can be started. All of those are RomWBW's own tools.
 | `main.c` | The window |
 | `link.c` | CP/M commands and XMODEM |
 | `web.c` | Reading a web page listing, and fetching a file |
+| `arc.c` | Opening an archive into a folder |
 | `tests/` | Checks that need no machine and no network: `make check` |
 
 ## Credits

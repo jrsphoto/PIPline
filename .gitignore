@@ -3,5 +3,6 @@
 *.o
 /tests/test_link
 /tests/test_web
+/tests/test_arc
 .nfs*
 /PIPLine_icon.jpg

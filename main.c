@@ -9,6 +9,7 @@
  */
 #include "link.h"
 #include "web.h"
+#include "arc.h"
 
 #include <errno.h>
 #include <glib/gstdio.h>
@@ -384,6 +385,11 @@ static void add(GtkWidget *box, GtkWidget *child) { gtk_box_append(GTK_BOX(box),
 static GtkWidget *button(const char *label, const char *tip, GCallback clicked);
 static void set_url(Side *s, const char *url);
 static void open_in_editor(Row *r);
+static void unpack_row(Side *s, Row *r);
+static void unpack_clicked(void);
+static void web_busy(gboolean on, const char *message);
+static void show_place(Side *s, PlaceKind want);
+static const char *temp_folder(void);
 static gboolean confirm(const char *title, const char *text, GPtrArray *names, const char *yes);
 static gboolean can_copy(Side *from, Side *to);
 static void save_sides(void);
@@ -630,13 +636,15 @@ static void update_buttons(void)
     gtk_widget_set_sensitive(app.view, can_view);
     gboolean can_edit = here()->kind == PLACE_PC && n_here == 1 && one && !one->folder;
     gtk_widget_set_sensitive(app.edit, can_edit);
+    gboolean can_unpack = here()->kind != PLACE_CPM && !app.busy && n_here == 1 && one &&
+                          !one->folder && arc_is_archive(one->name);
     gtk_widget_set_sensitive(app.mkdir, here()->kind == PLACE_PC);
     GActionMap *m = G_ACTION_MAP(g_application_get_default());
     static const char *const names[] = { "delete", "rename", "view", "newfolder", "copy",
-                                        "edit" };
+                                        "edit", "unpack" };
     gboolean on[] = { can_del, can_ren, can_view, here()->kind == PLACE_PC,
-                      can_copy(here(), &app.side[app.active ? 0 : 1]), can_edit };
-    for (int i = 0; i < 6; i++)
+                      can_copy(here(), &app.side[app.active ? 0 : 1]), can_edit, can_unpack };
+    for (int i = 0; i < 7; i++)
         g_simple_action_set_enabled(G_SIMPLE_ACTION(g_action_map_lookup_action(m, names[i])), on[i]);
     g_simple_action_set_enabled(G_SIMPLE_ACTION(g_action_map_lookup_action(m, "connect")),
                                 !app.worker && !app.busy);
@@ -794,6 +802,8 @@ static void side_opened(GtkColumnView *view, guint position, gpointer user)
     Row *r = g_list_model_get_item(G_LIST_MODEL(s->pick), position);
     if (r && r->folder)
         s->kind == PLACE_WEB ? set_url(s, r->path) : set_folder(s, r->path);
+    else if (r && arc_is_archive(r->name))
+        unpack_row(s, r);
     else if (r && s->kind == PLACE_PC)
         open_in_editor(r);
     g_clear_object(&r);
@@ -1202,16 +1212,17 @@ static void copy_rows_to_cpm(GPtrArray *rows)
         job_free(j);
 }
 
-static void web_then_copy(GPtrArray *local);
-static void web_then_land(GPtrArray *local);
-static void fetch_chosen(void (*then)(GPtrArray *local));
-static void fetch_chosen_to(Side *from, const char *dir, void (*then)(GPtrArray *local));
+static void web_then_copy(GPtrArray *local, gpointer user);
+static void web_then_land(GPtrArray *local, gpointer user);
+static void fetch_chosen(void (*then)(GPtrArray *local, gpointer user));
+static void fetch_chosen_to(Side *from, const char *dir,
+                            void (*then)(GPtrArray *local, gpointer user), gpointer user);
 
 /* A folder or a page into a folder on this PC. */
 static void copy_into_folder(Side *from, Side *to)
 {
     if (from->kind == PLACE_WEB) {
-        fetch_chosen_to(from, to->folder, web_then_land);
+        fetch_chosen_to(from, to->folder, web_then_land, NULL);
         return;
     }
     GPtrArray *rows = chosen(from->pick);
@@ -1552,7 +1563,7 @@ static void view_local(Row *r)
     }
 }
 
-static void web_then_view(GPtrArray *local);
+static void web_then_view(GPtrArray *local, gpointer user);
 
 static void pc_view(void)
 {
@@ -1823,6 +1834,8 @@ static void make_menu(Side *s)
     g_menu_append(top, "View", "app.view");
     if (pc)
         g_menu_append(top, "Edit...", "app.edit");
+    if (!cpm)
+        g_menu_append(top, "Unpack...", "app.unpack");
     if (pc || cpm) {
         g_menu_append(rest, "Rename...", "app.rename");
         g_menu_append(rest, cpm ? "Erase..." : "Move to Trash...", "app.delete");
@@ -1864,6 +1877,7 @@ static void add_right_click(Side *s)
 static void cancel_clicked(void)
 {
     web_cancel();
+    arc_cancel();
     if (app.worker) {
         say("Cancelling");
         worker_cancel(app.worker);
@@ -2404,6 +2418,109 @@ static gboolean term_fits(void)
     return fit;
 }
 
+/* --- unpacking an archive ------------------------------------------------ */
+
+/*
+ * A zip on a page or on this PC, opened into a folder you pick, with the result
+ * shown in the other panel. CP/M's own .LBR is not here on purpose: RomWBW's
+ * ROM disk carries NULU, which opens one on the machine, squeezed members and
+ * all, which nothing on this side does.
+ */
+static void unpack_progress(const char *name, int done, gpointer user)
+{
+    (void)user;
+    char *text = g_strdup_printf("Unpacking %s  (%d so far)", name, done + 1);
+    say(text);
+    g_free(text);
+}
+
+static void unpack_done(const char *folder, GError *e, gpointer user)
+{
+    Side *show_in = user;
+    web_busy(FALSE, NULL);
+    if (e) {
+        if (g_error_matches(e, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            say("Stopped unpacking. What came out is still there.");
+        else
+            complain(e->message);
+        return;
+    }
+    say("Unpacked.");
+    /* Show it where the files now are, which is the point of asking. */
+    if (show_in && show_in->kind != PLACE_CPM)
+        set_folder(show_in, folder);
+    else if (show_in)
+        show_place(show_in, PLACE_PC), set_folder(show_in, folder);
+}
+
+static void start_unpack(const char *path, const char *folder, Side *show_in)
+{
+    web_busy(TRUE, NULL);
+    arc_unpack(path, folder, unpack_progress, unpack_done, show_in);
+}
+
+/* The archive came off a page, so it is here in the temporary folder now. */
+static void web_then_unpack(GPtrArray *local, gpointer user)
+{
+    char *folder = user;
+    if (local->len == 1)
+        start_unpack(((Row *)local->pdata[0])->path, folder, &app.side[app.active ? 0 : 1]);
+    g_ptr_array_unref(local);
+    g_free(folder);
+}
+
+typedef struct {
+    Side *from;
+    char *path;                         /* NULL when it still has to be fetched */
+} Unpack;
+
+static void unpack_where(GObject *dialog, GAsyncResult *result, gpointer user)
+{
+    Unpack *u = user;
+    GFile *f = gtk_file_dialog_select_folder_finish(GTK_FILE_DIALOG(dialog), result, NULL);
+    char *folder = f ? g_file_get_path(f) : NULL;
+    if (folder && u->path)
+        start_unpack(u->path, folder, &app.side[app.active ? 0 : 1]);
+    else if (folder)
+        fetch_chosen_to(u->from, temp_folder(), web_then_unpack, g_steal_pointer(&folder));
+    g_free(folder);
+    g_clear_object(&f);
+    g_free(u->path);
+    g_free(u);
+}
+
+static void unpack_row(Side *from, Row *r)
+{
+    if (app.busy || !r || r->folder || from->kind == PLACE_CPM)
+        return;
+    Unpack *u = g_new0(Unpack, 1);
+    u->from = from;
+    if (from->kind == PLACE_PC)
+        u->path = g_strdup(r->path);    /* already here; a page needs fetching first */
+
+    /* Offer the other panel's folder, since that is where it will be shown. */
+    Side *other = &app.side[app.active ? 0 : 1];
+    const char *start = other->kind == PLACE_PC && other->folder ? other->folder
+                      : from->kind == PLACE_PC && from->folder   ? from->folder
+                                                                 : g_get_home_dir();
+    GtkFileDialog *d = gtk_file_dialog_new();
+    char *title = g_strdup_printf("Where should %s be unpacked?", r->name);
+    gtk_file_dialog_set_title(d, title);
+    GFile *at = g_file_new_for_path(start);
+    gtk_file_dialog_set_initial_folder(d, at);
+    gtk_file_dialog_select_folder(d, app.window, NULL, unpack_where, u);
+    g_object_unref(at);
+    g_object_unref(d);
+    g_free(title);
+}
+
+static void unpack_clicked(void)
+{
+    Row *r = picked_one(here()->pick);
+    if (r && arc_is_archive(r->name))
+        unpack_row(here(), r);
+}
+
 /* --- typing a file into Forth or a BASIC --------------------------------- */
 
 static void run_type(Job *j, Link *l)
@@ -2457,7 +2574,7 @@ static void type_local(Row *r)
     g_free(body);
 }
 
-static void web_then_type(GPtrArray *local);
+static void web_then_type(GPtrArray *local, gpointer user);
 
 static void type_file(void)
 {
@@ -2622,7 +2739,8 @@ typedef struct {
     GPtrArray *local;                   /* the copies that came down */
     guint at;
     char *dir;                          /* where they land */
-    void (*then)(GPtrArray *local);     /* takes the copies */
+    void (*then)(GPtrArray *local, gpointer user);   /* takes the copies */
+    gpointer user;
 } Fetch;
 
 static void fetch_free(Fetch *f)
@@ -2673,11 +2791,12 @@ static void fetched_one(GPtrArray *items, GBytes *data, GError *e, gpointer user
 static void fetch_next(Fetch *f)
 {
     if (f->at >= f->rows->len) {
-        void (*then)(GPtrArray *) = f->then;
+        void (*then)(GPtrArray *, gpointer) = f->then;
+        gpointer user = f->user;
         GPtrArray *local = g_steal_pointer(&f->local);
         fetch_free(f);
         web_busy(FALSE, NULL);
-        then(local);
+        then(local, user);
         return;
     }
     Row *src = f->rows->pdata[f->at];
@@ -2700,7 +2819,8 @@ static void fetch_next(Fetch *f)
 }
 
 /* Fetch what is chosen on the page into dir, then hand the copies to then. */
-static void fetch_chosen_to(Side *from, const char *dir, void (*then)(GPtrArray *local))
+static void fetch_chosen_to(Side *from, const char *dir,
+                            void (*then)(GPtrArray *local, gpointer user), gpointer user)
 {
     GPtrArray *rows = chosen(from->pick);
     for (guint i = rows->len; i-- > 0;)
@@ -2712,6 +2832,7 @@ static void fetch_chosen_to(Side *from, const char *dir, void (*then)(GPtrArray 
     }
     Fetch *f = g_new0(Fetch, 1);
     f->dir = g_strdup(dir);
+    f->user = user;
     f->rows = rows;
     f->local = g_ptr_array_new_with_free_func(g_object_unref);
     f->then = then;
@@ -2720,34 +2841,38 @@ static void fetch_chosen_to(Side *from, const char *dir, void (*then)(GPtrArray 
 }
 
 /* Into the temporary folder, for something that then wants the bytes. */
-static void fetch_chosen(void (*then)(GPtrArray *local))
+static void fetch_chosen(void (*then)(GPtrArray *local, gpointer user))
 {
-    fetch_chosen_to(here(), temp_folder(), then);
+    fetch_chosen_to(here(), temp_folder(), then, NULL);
 }
 
-static void web_then_copy(GPtrArray *local)
+static void web_then_copy(GPtrArray *local, gpointer user)
 {
+    (void)user;
     copy_rows_to_cpm(local);            /* takes them */
 }
 
 /* Straight into a folder the person picked, so the copies are theirs to keep. */
-static void web_then_land(GPtrArray *local)
+static void web_then_land(GPtrArray *local, gpointer user)
 {
+    (void)user;
     char *text = g_strdup_printf("Got %u file%s.", local->len, local->len == 1 ? "" : "s");
     say(text);
     g_free(text);
     g_ptr_array_unref(local);
 }
 
-static void web_then_view(GPtrArray *local)
+static void web_then_view(GPtrArray *local, gpointer user)
 {
+    (void)user;
     if (local->len == 1)
         view_local(local->pdata[0]);
     g_ptr_array_unref(local);
 }
 
-static void web_then_type(GPtrArray *local)
+static void web_then_type(GPtrArray *local, gpointer user)
 {
+    (void)user;
     if (local->len == 1)
         type_local(local->pdata[0]);
     g_ptr_array_unref(local);
@@ -4178,6 +4303,7 @@ static void startup(GtkApplication *gtk)
         { "newfolder", G_CALLBACK(pc_new_folder) },
         { "bootsetup", G_CALLBACK(show_boot_setup) },
         { "edit", G_CALLBACK(edit_clicked) },
+        { "unpack", G_CALLBACK(unpack_clicked) },
     };
     for (gsize i = 0; i < G_N_ELEMENTS(actions); i++) {
         GSimpleAction *a = g_simple_action_new(actions[i].name, NULL);

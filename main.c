@@ -659,6 +659,7 @@ static void update_buttons(void)
     gboolean can_unpack = here()->kind != PLACE_CPM && !app.busy && n_here == 1 && one &&
                           !one->folder && arc_is_archive(one->name);
     gtk_widget_set_sensitive(app.mkdir, here()->kind == PLACE_PC);
+    g_clear_object(&one);
     GActionMap *m = G_ACTION_MAP(g_application_get_default());
     static const char *const names[] = { "delete", "rename", "view", "newfolder", "copy",
                                         "edit", "unpack" };
@@ -1594,6 +1595,7 @@ static void pc_view(void)
     Row *r = picked_one(here()->pick);
     if (r)
         view_local(r);
+    g_clear_object(&r);
 }
 
 /* --- on CP/M --- */
@@ -2638,6 +2640,7 @@ static void type_file(void)
     Row *r = picked_one(here()->pick);
     if (r && !r->folder)
         type_local(r);
+    g_clear_object(&r);
 }
 
 /* --- the session's temporary folder --------------------------------------- */

@@ -4115,8 +4115,10 @@ static void build_window(GtkApplication *gtk)
     gtk_window_set_title(app.window, "PIPLine");
     gtk_window_set_icon_name(app.window, APP_ID);
     GtkWidget *main = vbox(), *upper = vbox();
-    gtk_widget_set_margin_start(main, 8);
-    gtk_widget_set_margin_end(main, 8);
+    /* The sides need more than the top and bottom: the file lists and the
+     * terminal have frames that would otherwise sit on the window edge. */
+    gtk_widget_set_margin_start(main, 16);
+    gtk_widget_set_margin_end(main, 16);
     gtk_widget_set_margin_top(main, 8);
     gtk_widget_set_margin_bottom(main, 8);
     add(main, build_top());

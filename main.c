@@ -92,6 +92,7 @@ typedef struct {
 
 typedef struct Job Job;
 typedef struct Worker Worker;
+typedef struct Edit Edit;
 struct Job {
     void (*run)(Job *j, Link *l);       /* in the worker */
     void (*done)(Job *j);               /* in the window */
@@ -111,6 +112,7 @@ struct Job {
     char *line;                         /* one line to type at the machine */
     BootItem *boot;                     /* what to start */
     GPtrArray *found;                   /* what the loader says it can start */
+    Edit *edit;                         /* the Editing window that asked, if any */
 };
 
 struct Worker {
@@ -137,6 +139,7 @@ static struct {
     GtkWidget *panes, *split, *term_area, *term, *term_size;
     char **port_names;
     char *temp;                         /* where fetched copies go for this session */
+    GPtrArray *edits;                   /* Edit, one per Editing window on screen */
     GKeyFile *settings;
     Worker *worker;
     int worker_number;
@@ -384,7 +387,8 @@ static GtkWidget *vbox(void) { return gtk_box_new(GTK_ORIENTATION_VERTICAL, 6); 
 static void add(GtkWidget *box, GtkWidget *child) { gtk_box_append(GTK_BOX(box), child); }
 static GtkWidget *button(const char *label, const char *tip, GCallback clicked);
 static void set_url(Side *s, const char *url);
-static void open_in_editor(Row *r);
+static gboolean open_in_editor(const char *path, const char *name);
+static void edits_sensitive(gboolean on);
 static void unpack_row(Side *s, Row *r);
 static void send_rules(void);
 static void unpack_clicked(void);
@@ -642,8 +646,16 @@ static void update_buttons(void)
         : "PC files go to the Trash. CP/M files are erased for good. Key: Delete");
     gtk_widget_set_sensitive(app.ren, can_ren);
     gtk_widget_set_sensitive(app.view, can_view);
-    gboolean can_edit = here()->kind == PLACE_PC && n_here == 1 && one && !one->folder;
+    gboolean can_edit = n_here == 1 && one && !one->folder &&
+                        (here()->kind == PLACE_PC ||
+                         (here()->kind == PLACE_CPM && can_ren));
     gtk_widget_set_sensitive(app.edit, can_edit);
+    set_tip(app.edit, here()->kind == PLACE_CPM
+        ? "Brings a copy of the file over, opens it in your editor, and offers to send it back. "
+          "Settings can name which program; otherwise the desktop decides."
+        : "Opens a file on this PC in your editor. Settings can name which program; otherwise "
+          "the desktop decides.");
+    edits_sensitive(ready);
     gboolean can_unpack = here()->kind != PLACE_CPM && !app.busy && n_here == 1 && one &&
                           !one->folder && arc_is_archive(one->name);
     gtk_widget_set_sensitive(app.mkdir, here()->kind == PLACE_PC);
@@ -813,7 +825,7 @@ static void side_opened(GtkColumnView *view, guint position, gpointer user)
     else if (r && arc_is_archive(r->name))
         unpack_row(s, r);
     else if (r && s->kind == PLACE_PC)
-        open_in_editor(r);
+        open_in_editor(r->path, r->name);
     g_clear_object(&r);
 }
 
@@ -1842,7 +1854,7 @@ static void make_menu(Side *s)
     GMenu *m = g_menu_new(), *top = g_menu_new(), *rest = g_menu_new();
     g_menu_append(top, "Copy", "app.copy");
     g_menu_append(top, "View", "app.view");
-    if (pc)
+    if (pc || cpm)
         g_menu_append(top, "Edit...", "app.edit");
     if (!cpm)
         g_menu_append(top, "Unpack...", "app.unpack");
@@ -2628,6 +2640,52 @@ static void type_file(void)
         type_local(r);
 }
 
+/* --- the session's temporary folder --------------------------------------- */
+
+/*
+ * One folder for the whole session, removed when the window closes. Copies
+ * fetched from a web page land in it, and so does the copy of a CP/M file being
+ * edited, which gets a folder of its own inside it so that two files with the
+ * same name cannot tread on each other.
+ */
+static const char *temp_folder(void)
+{
+    if (!app.temp) {
+        GError *e = NULL;
+        app.temp = g_dir_make_tmp("pipline-XXXXXX", &e);
+        if (!app.temp) {
+            complain(e->message);
+            g_clear_error(&e);
+        }
+    }
+    return app.temp;
+}
+
+/* Empties a folder and removes it. */
+static void remove_tree(const char *path)
+{
+    GDir *d = g_dir_open(path, 0, NULL);
+    for (const char *name; d && (name = g_dir_read_name(d));) {
+        char *sub = g_build_filename(path, name, NULL);
+        /* A link is removed, never followed, so nothing outside here can go. */
+        if (!g_file_test(sub, G_FILE_TEST_IS_SYMLINK) && g_file_test(sub, G_FILE_TEST_IS_DIR))
+            remove_tree(sub);
+        else
+            g_unlink(sub);
+        g_free(sub);
+    }
+    if (d)
+        g_dir_close(d);
+    g_rmdir(path);
+}
+
+static void temp_clear(void)
+{
+    if (app.temp)
+        remove_tree(app.temp);
+    g_clear_pointer(&app.temp, g_free);
+}
+
 /* --- opening a file in an editor ----------------------------------------- */
 
 /*
@@ -2635,41 +2693,332 @@ static void type_file(void)
  * Settings. The desktop's own choice means this needs no setting at all, and it
  * is the part that would still work on a Mac.
  */
-static void open_in_editor(Row *r)
+static gboolean open_in_editor(const char *path, const char *name)
 {
     char *cmd = g_key_file_get_string(app.settings, "window", "editor", NULL);
     GError *e = NULL;
     gboolean ok;
     if (cmd && *g_strstrip(cmd)) {
-        char *quoted = g_shell_quote(r->path);
+        char *quoted = g_shell_quote(path);
         char *line = g_strdup_printf("%s %s", cmd, quoted);
         ok = g_spawn_command_line_async(line, &e);
         g_free(line);
         g_free(quoted);
     } else {
-        char *uri = g_filename_to_uri(r->path, NULL, &e);
+        char *uri = g_filename_to_uri(path, NULL, &e);
         ok = uri && g_app_info_launch_default_for_uri(uri, NULL, &e);
         g_free(uri);
     }
     if (!ok) {
-        char *text = g_strdup_printf("Cannot open %s: %s", r->name,
+        char *text = g_strdup_printf("Cannot open %s: %s", name,
                                      e ? e->message : "no program would take it");
         complain(text);
         g_free(text);
     }
     g_clear_error(&e);
     g_free(cmd);
+    return ok;
 }
 
-/* Only a file on this PC. A fetched copy of a web file is thrown away, and a
- * CP/M file would have to come over and go back, which is its own job. */
-static void edit_clicked(void)
+static void pc_edit(void)
 {
-    if (here()->kind != PLACE_PC)
-        return;
     Row *r = picked_one(here()->pick);
     if (r && !r->folder)
-        open_in_editor(r);
+        open_in_editor(r->path, r->name);
+    g_clear_object(&r);
+}
+
+/* --- editing a file that is on the machine -------------------------------- */
+
+/*
+ * A copy comes over into a folder of its own, the editor opens it, and a small
+ * window stays up while the person works. They say when it goes back, rather
+ * than it being offered each time the file is saved: an editor that saves on a
+ * timer would ask over and over, and several of them save by writing a new file
+ * and renaming it over the old, which is not something to read as "they pressed
+ * save".
+ *
+ * An Edit keeps its own copy of the drive and of the text conversion, because
+ * the drive chooser and the tick may well have moved on by the time they
+ * finish. If the drive letter has since become a different disk,
+ * link_check_drive refuses the send and says so.
+ */
+struct Edit {
+    GtkWidget *window, *send, *cancel;
+    char *folder;               /* holds the copy, removed with this window */
+    char *path;                 /* the copy on this PC */
+    char *name;                 /* what it is called on CP/M */
+    Drive *drive;
+    gboolean convert;
+    gboolean sending;           /* a send is with the worker: do not close yet */
+    gint64 size, time;          /* the copy as it was fetched, or last sent */
+};
+
+static void edit_closed(GtkWidget *w, gpointer user);
+
+static void edit_free(Edit *e)
+{
+    if (e->window) {
+        /* The main window is closing with this one still up. */
+        g_signal_handlers_disconnect_by_func(e->window, G_CALLBACK(edit_closed), e);
+        gtk_window_destroy(GTK_WINDOW(e->window));
+    }
+    remove_tree(e->folder);
+    g_free(e->folder);
+    g_free(e->path);
+    g_free(e->name);
+    g_clear_pointer(&e->drive, drive_free);
+    g_free(e);
+}
+
+static void edit_closed(GtkWidget *w, gpointer user)
+{
+    Edit *e = user;
+    (void)w;
+    e->window = NULL;                   /* it is already going */
+    if (app.edits)
+        g_ptr_array_remove(app.edits, e);       /* which frees it, and the copy with it */
+}
+
+/* An Edit whose window is still on screen. A job can come back after it closed. */
+static Edit *edit_live(Edit *e)
+{
+    guint at;
+    return e && app.edits && g_ptr_array_find(app.edits, e, &at) ? e : NULL;
+}
+
+/* Send it back waits on the machine. Cancel waits only on this window's send. */
+static void edits_sensitive(gboolean on)
+{
+    for (guint i = 0; app.edits && i < app.edits->len; i++) {
+        Edit *e = app.edits->pdata[i];
+        gtk_widget_set_sensitive(e->send, on);
+        gtk_widget_set_sensitive(e->cancel, !e->sending);
+    }
+}
+
+/* The copy as it stands, so a later change can be noticed. */
+static void edit_remember(Edit *e)
+{
+    struct stat st;
+    gboolean there = stat(e->path, &st) == 0;
+    e->size = there ? st.st_size : -1;
+    e->time = there ? st.st_mtime : -1;
+}
+
+/*
+ * Only used to decide whether closing needs a warning. A save in the same
+ * second as the fetch, leaving the same size, is missed, which costs a warning
+ * and nothing else. Send it back never leans on this.
+ */
+static gboolean edit_changed(Edit *e)
+{
+    struct stat st;
+    if (stat(e->path, &st) != 0)
+        return FALSE;                   /* gone, so there is nothing to send */
+    return st.st_size != e->size || st.st_mtime != e->time;
+}
+
+static void done_edit_send(Job *j)
+{
+    Edit *e = edit_live(j->edit);
+    if (e)
+        e->sending = FALSE;             /* first, so no outcome leaves it stuck open */
+    if (j->error) {
+        complain(j->error->message);
+        return;
+    }
+    const Item *it = j->items->len ? j->items->pdata[0] : NULL;
+    char *text = g_strdup_printf("%s%s %s %c:.", j->cancelled ? "Cancelled. " : "",
+                                 it ? it->name : "The file",
+                                 j->good ? "went back to" : "did not go back to",
+                                 j->drive->letter);
+    Side *s = cpm_panel();
+    if (j->files && s)
+        show_files(s, j->files, text);
+    else
+        say(text);
+    if (j->bad->len) {
+        char *all = g_strdup_printf("%s\n%s", text, j->bad->str);
+        complain(all);
+        g_free(all);
+    }
+    g_free(text);
+    /*
+     * The file is back, so there is nothing left for the window to do. A send
+     * that failed leaves it up instead, with the copy and its changes still
+     * there, so trying again costs nothing. Nothing may touch the Edit after
+     * this: closing it frees it, and the copy with it.
+     */
+    if (e && j->good)
+        gtk_window_destroy(GTK_WINDOW(e->window));
+}
+
+static void edit_send(Edit *e)
+{
+    if (!app.worker || !app.connected || app.busy)
+        return;
+    Job *j = job_new(run_send, done_edit_send);
+    j->side = cpm_panel();
+    j->drive = drive_copy(e->drive);
+    j->convert = e->convert;
+    j->items = g_ptr_array_new_with_free_func((GDestroyNotify)item_free);
+    Item *it = g_new0(Item, 1);
+    it->path = g_strdup(e->path);
+    it->name = g_strdup(e->name);
+    it->replace = TRUE;
+    g_ptr_array_add(j->items, it);
+    j->edit = e;
+    e->sending = TRUE;
+    j->label = g_strdup_printf("Sending %s back to %c:", e->name, e->drive->letter);
+    start(j->label, j);
+}
+
+static gboolean edit_closing(GtkWindow *w, gpointer user)
+{
+    Edit *e = user;
+    (void)w;
+    if (e->sending) {
+        complain("Wait for the file to finish going back. It can be stopped from the main "
+                 "window.");
+        return TRUE;                    /* it stays open */
+    }
+    if (edit_changed(e)) {
+        char *text = g_strdup_printf("%s has been saved, but not sent back to %c:. Closing this "
+                                     "removes the copy, and those changes with it.",
+                                     e->name, e->drive->letter);
+        gboolean go = confirm("Changes not sent back", text, NULL, "Remove it");
+        g_free(text);
+        if (!go)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void edit_cancelled(Edit *e) { gtk_window_close(GTK_WINDOW(e->window)); }
+
+static void edit_window(Edit *e)
+{
+    e->window = gtk_window_new();
+    char *title = g_strdup_printf("Editing %c:%s", e->drive->letter, e->name);
+    gtk_window_set_title(GTK_WINDOW(e->window), title);
+    gtk_window_set_transient_for(GTK_WINDOW(e->window), app.window);
+    gtk_window_set_resizable(GTK_WINDOW(e->window), FALSE);
+
+    GtkWidget *box = vbox();
+    gtk_widget_set_margin_top(box, 12);
+    gtk_widget_set_margin_bottom(box, 12);
+    gtk_widget_set_margin_start(box, 12);
+    gtk_widget_set_margin_end(box, 12);
+    char *said = g_strdup_printf("A copy of %c:%s is open in your editor.\n\n"
+                                 "Save it there, then press Send it back. The file on %c: is "
+                                 "replaced and this window closes.\nCancel closes it without "
+                                 "sending. Either way the copy is removed from this PC.",
+                                 e->drive->letter, e->name, e->drive->letter);
+    GtkWidget *what = gtk_label_new(said);
+    gtk_label_set_xalign(GTK_LABEL(what), 0);
+    add(box, what);
+    GtkWidget *where = gtk_label_new(e->path);
+    gtk_label_set_xalign(GTK_LABEL(where), 0);
+    gtk_label_set_selectable(GTK_LABEL(where), TRUE);
+    gtk_widget_add_css_class(where, "dim-label");
+    set_tip(where, "Where the copy is, in case you want to open it by hand");
+    add(box, where);
+
+    GtkWidget *row = hbox();
+    gtk_widget_set_halign(row, GTK_ALIGN_END);
+    gtk_widget_set_margin_top(row, 6);
+    e->cancel = gtk_button_new_with_label("Cancel");
+    set_tip(e->cancel, "Closes this without sending, and removes the copy from this PC");
+    g_signal_connect_swapped(e->cancel, "clicked", G_CALLBACK(edit_cancelled), e);
+    e->send = gtk_button_new_with_label("Send it back");
+    set_tip(e->send, "Replaces the file on the machine with this copy, and closes this");
+    g_signal_connect_swapped(e->send, "clicked", G_CALLBACK(edit_send), e);
+    gtk_widget_set_sensitive(e->send, app.connected && !app.busy);
+    add(row, e->cancel);
+    add(row, e->send);
+    add(box, row);
+
+    gtk_window_set_child(GTK_WINDOW(e->window), box);
+    g_signal_connect(e->window, "close-request", G_CALLBACK(edit_closing), e);
+    g_signal_connect(e->window, "destroy", G_CALLBACK(edit_closed), e);
+    gtk_window_present(GTK_WINDOW(e->window));
+    g_free(said);
+    g_free(title);
+}
+
+/* The copy is here. Open the editor, and only then put the window up. */
+static void done_edit(Job *j)
+{
+    Item *it = j->items->pdata[0];
+    char *folder = g_path_get_dirname(it->path);
+    if (j->cancelled || j->error || j->bad->len || !j->good) {
+        if (j->cancelled)
+            say("Cancelled.");
+        else
+            complain(j->error ? j->error->message : j->bad->str);
+        remove_tree(folder);
+        g_free(folder);
+        return;
+    }
+    Edit *e = g_new0(Edit, 1);
+    e->folder = folder;                 /* takes it */
+    e->path = g_strdup(it->path);
+    e->name = g_strdup(it->name);
+    e->drive = drive_copy(j->drive);
+    e->convert = j->convert;
+    edit_remember(e);
+    if (!open_in_editor(e->path, e->name)) {
+        edit_free(e);
+        return;
+    }
+    say("Ready.");
+    if (!app.edits)
+        app.edits = g_ptr_array_new_with_free_func((GDestroyNotify)edit_free);
+    g_ptr_array_add(app.edits, e);
+    edit_window(e);
+}
+
+static void cpm_edit(void)
+{
+    Row *r = picked_one(here()->pick);
+    Drive *d = chosen_drive();
+    if (!r || !d || !app.worker || !app.connected || app.busy) {
+        g_clear_object(&r);
+        return;
+    }
+    const char *temp = temp_folder();
+    char *folder = temp ? g_build_filename(temp, "edit-XXXXXX", NULL) : NULL;
+    if (!folder || !g_mkdtemp_full(folder, 0700)) {
+        if (folder)
+            complain("Cannot make a folder to hold the copy.");
+        g_free(folder);
+        g_object_unref(r);
+        return;
+    }
+    Job *j = job_new(run_receive, done_edit);
+    j->drive = drive_copy(d);
+    j->convert = gtk_check_button_get_active(GTK_CHECK_BUTTON(app.convert));
+    j->items = g_ptr_array_new_with_free_func((GDestroyNotify)item_free);
+    Item *it = g_new0(Item, 1);
+    it->name = g_strdup(r->name);
+    char *pc_name = g_strdelimit(g_strdup(it->name), "/", '-');
+    it->path = g_build_filename(folder, pc_name, NULL);
+    g_ptr_array_add(j->items, it);
+    j->label = g_strdup_printf("Reading %s to edit it", it->name);
+    start(j->label, j);
+    g_free(pc_name);
+    g_free(folder);
+    g_object_unref(r);
+}
+
+/* A fetched copy of a web file is thrown away, so Edit stays off for a page. */
+static void edit_clicked(void)
+{
+    if (here()->kind == PLACE_CPM)
+        cpm_edit();
+    else if (here()->kind == PLACE_PC)
+        pc_edit();
 }
 
 /* --- a web page in the left panel ---------------------------------------- */
@@ -2684,36 +3033,6 @@ static void edit_clicked(void)
  * fetches what is needed into a temporary folder and then does the usual thing
  * with it.
  */
-
-/* One temporary folder for the whole session, emptied when the window closes. */
-static const char *temp_folder(void)
-{
-    if (!app.temp) {
-        GError *e = NULL;
-        app.temp = g_dir_make_tmp("pipline-XXXXXX", &e);
-        if (!app.temp) {
-            complain(e->message);
-            g_clear_error(&e);
-        }
-    }
-    return app.temp;
-}
-
-static void temp_clear(void)
-{
-    if (!app.temp)
-        return;
-    GDir *d = g_dir_open(app.temp, 0, NULL);
-    for (const char *name; d && (name = g_dir_read_name(d));) {
-        char *path = g_build_filename(app.temp, name, NULL);
-        g_unlink(path);
-        g_free(path);
-    }
-    if (d)
-        g_dir_close(d);
-    g_rmdir(app.temp);
-    g_clear_pointer(&app.temp, g_free);
-}
 
 static void web_busy(gboolean on, const char *message)
 {
@@ -3591,8 +3910,8 @@ static GtkWidget *build_panes(void)
     add(middle, app.side_label);
     app.view = button("View", "Shows a file as text, or in hex if it is a program",
                       G_CALLBACK(view_clicked));
-    app.edit = button("Edit...", "Opens a file on this PC in your editor. Settings can name "
-                                 "which program; otherwise the desktop decides.",
+    app.edit = button("Edit...", "Opens a file in your editor. A file on the machine comes over "
+                                 "first, and can be sent back.",
                       G_CALLBACK(edit_clicked));
     app.ren = button("Rename...", "Gives one file a new name. Key: F2", G_CALLBACK(rename_clicked));
     app.del = button("Delete...", "PC files go to the Trash. CP/M files are erased for good. "
@@ -4344,6 +4663,7 @@ static gboolean close_window(void)
     }
     save_settings();
     web_stop();
+    g_clear_pointer(&app.edits, g_ptr_array_unref);     /* each copy goes with its window */
     temp_clear();
     disconnect_port("Not connected");
     g_clear_handle_id(&app.reload_timer, g_source_remove);

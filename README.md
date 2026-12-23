@@ -156,12 +156,21 @@ You can see each CP/M command in the terminal as PIPLine types it.
   some network drives, it asks again before it deletes them for good. On CP/M
   it uses ERA, and CP/M has no Trash, so it asks first. It cannot erase or
   rename read only files, or anything on the ROM disk.
-* **Edit** opens a file on this PC in an editor, and so does a double-click on
-  it. **Settings** can name the program, such as `gedit` or `kate`, with the
-  file name put after it. Left empty, the desktop decides, the way it would if
-  you opened the file from a file manager. It is for files on this PC only: a
-  copy fetched from a page is thrown away when you close the window, and a CP/M
-  file would have to come over and go back again.
+* **Edit** opens a file in an editor, and so does a double-click on a file on
+  this PC. **Settings** can name the program, such as `gedit` or `kate`, with
+  the file name put after it. Left empty, the desktop decides, the way it would
+  if you opened the file from a file manager.
+* Editing a file that is on the machine brings a copy over first. A small
+  **Editing** window stays up while you work. Save in your editor as often as
+  you like, then press **Send it back**: the file on the machine is replaced and
+  the window closes. **Cancel** closes it without sending, and asks first if you
+  saved something you never sent. Either way the copy is removed from this PC.
+  A send that fails leaves the window up with your changes still there, so you
+  can try again. The drive is remembered from when the copy came over, so
+  changing the drive chooser part way through cannot send it to the wrong disk.
+  A read only file, and anything on the ROM disk, cannot be edited this way,
+  for the same reason it cannot be renamed. A copy fetched from a web page is
+  thrown away when you close the window, so Edit stays off for a page.
 * **View** shows a text file in a window, or a hex dump for a program. A CP/M
   file is read over the serial port to do this, but it is not saved on the PC.
 * CP/M stores files in 128-byte blocks, so a program that comes back can be up

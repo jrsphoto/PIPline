@@ -182,6 +182,44 @@ Rules that matter:
 * A panel saved on a web page reopens on its folder instead. Fetching a page
   before the window is even up would surprise the user.
 
+## Editing a CP/M file
+
+An `Edit` is one window and one copy. The copy goes in a folder of its own
+inside the session's temporary folder, so two files with the same name on
+different drives cannot tread on each other, and `remove_tree` takes the folder
+away when the window closes.
+
+The send back is a button, not a file watcher. That was John's call out of three
+offered shapes, and the reasons hold: an editor that saves on a timer would ask
+over and over, and vim and gedit save by writing a new file and renaming it over
+the old, which is not something to read as "they pressed save".
+
+**A successful send closes the window.** It was built to stay up for repeated
+sends; John tried it on the machine and said that reads as odd, which it does:
+once the file is back there is nothing left for the window to do. The close is
+in `done_edit_send` and only on `j->good`, so a send that failed or was stopped
+leaves the window up with the copy and its changes intact. Nothing may touch the
+`Edit` after that call, since closing frees it. The second button is therefore
+Cancel, not Finished.
+
+Three things the shape protects:
+
+* An `Edit` keeps its **own** `Drive` and its own `convert` flag, taken when the
+  copy came over. The drive chooser and the tick can move while the person is in
+  their editor. `link_check_drive` still refuses if that letter has since become
+  a different disk.
+* `app.edits` holds the live windows, and `edit_live` checks a `Job`'s `edit`
+  pointer against it, because a send can come back after its window closed.
+* `edit_closing` is the single place that decides whether a window may close, so
+  the Cancel button and the window's own close button get the same answer. It
+  refuses while `sending` is set, since closing removes the copy the worker is
+  reading, and `done_edit_send` clears that flag before anything else can return
+  early.
+
+`edit_changed` compares size and mtime only to decide whether closing needs a
+warning. A save in the same second as the fetch leaving the same size is missed.
+Send it back never leans on it.
+
 ## Opening an archive
 
 `arc.c` runs libarchive on a `GTask` thread, because unpacking is the one job
@@ -285,17 +323,18 @@ tick, the terminal log tick and the editor box.
 
 ## What is left
 
-Nothing in flight; the tree is clean and pushed. From the list John chose from,
-in the order I would take them:
+Nothing in flight; the tree is clean and pushed. Editing a CP/M file is done and
+needs John to try it on the machine. From the list John chose from, in the order
+I would take them:
 
 * **Read the CompactFlash card directly.** The card in a PC reader instead of
   3.6 KB a second over serial, as a fourth `PlaceKind` or a source switch on a
   panel. The biggest single win and the most work, with real risk to the card,
-  so read-only first. Check whether `cpmtools` already has a diskdef matching
-  his slices before writing any of it; RomWBW ships `Source/Images/diskdefs`.
-* **Edit a CP/M file on the PC.** Fetch, open in the editor, offer to send it
-  back on save. Small now: fetching, editing and sending all exist separately,
-  and `Edit` is already wired for local files only.
+  so read-only first. The geometry needs no guessing: RomWBW's own
+  `Source/Images/diskdefs` carries `wbw_hd512_0` upwards, one per slice, at 1040
+  tracks of 16 sectors of 512 bytes with 16 boot tracks, which is the offset
+  arithmetic already done. `cpmtools` itself is not installed on this box, so
+  the choice is installing it or reading the directory in PIPLine.
 * **Saved commands.** The command box has history but no pinned list. Would
   make `J:FORTH` one click.
 * **Fuzix files.** Booting to it works, `bootdev:` answer and all. Listing and

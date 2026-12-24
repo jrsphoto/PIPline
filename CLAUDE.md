@@ -36,7 +36,7 @@ What you *can* check, and should, after any change to `main.c`:
 Xvfb :99 -screen 0 1300x950x24 >/dev/null 2>&1 &
 sleep 2
 DISPLAY=:99 XDG_CONFIG_HOME=<scratch>/config XDG_STATE_HOME=<scratch>/state \
-    dbus-run-session -- ./pipline --no-connect >log 2>&1 &
+    dbus-run-session -- ./pipline >log 2>&1 &
 sleep 7
 pgrep -x pipline >/dev/null && echo up || echo "exited early"
 pkill -9 -x pipline; sleep 1; pkill -9 -x Xvfb
@@ -47,6 +47,9 @@ Four things that will waste your time otherwise:
 
 * **Always point XDG_CONFIG_HOME at a scratch directory.** Otherwise a test run
   overwrites John's real settings on close.
+* The port is not opened until Connect is pressed, so a test run cannot take it
+  from whatever John has on it. There used to be a `--no-connect` for this and
+  it is gone, because not connecting is now what happens anyway.
 * **`dbus-run-session` is required.** PIPLine is a single-instance
   `GtkApplication`, so without its own bus a second copy hands off to whatever
   is already running, exits 0, and pops *his* window to the front. That looks

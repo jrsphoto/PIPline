@@ -42,6 +42,9 @@ It lists USB serial adapters. For any other serial port, name it:
 
     ./pipline --port /dev/ttyS0
 
+It does not open the port when it starts. Choose the port and press **Connect**,
+so that starting the program never takes the port away from something else.
+
 Close any other terminal program first. Only one program can use the serial
 port. If the port will not open, your user probably needs to be in the `uucp`
 group (Arch) or the `dialout` group (Debian, Ubuntu).

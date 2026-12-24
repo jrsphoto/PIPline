@@ -173,7 +173,6 @@ static struct {
     char *where_app;
     /* command line */
     char *port_option;
-    gboolean no_connect;
 } app;
 
 typedef enum { MSG_TEXT, MSG_CONNECTED, MSG_LOST, MSG_PROGRESS, MSG_JOB, MSG_WHERE } MessageKind;
@@ -4438,7 +4437,7 @@ static GtkWidget *build_panes(void)
 static GtkWidget *build_status(void)
 {
     GtkWidget *line = hbox();
-    app.status = gtk_label_new("Not connected");
+    app.status = gtk_label_new("Not connected. Press Connect to open the serial port.");
     gtk_label_set_xalign(GTK_LABEL(app.status), 0);
     gtk_label_set_wrap(GTK_LABEL(app.status), TRUE);
     gtk_widget_set_hexpand(app.status, TRUE);
@@ -5322,8 +5321,6 @@ static void activate(GtkApplication *gtk)
     if (!app.window) {
         build_window(gtk);
         gtk_window_present(app.window);
-        if (app.port_names[0] && !app.no_connect)
-            connect_clicked();
     }
     gtk_window_present(app.window);
 }
@@ -5333,8 +5330,6 @@ int main(int argc, char **argv)
     static const GOptionEntry options[] = {
         { "port", 'p', 0, G_OPTION_ARG_FILENAME, &app.port_option, "Use this serial port",
           "/dev/ttyS0" },
-        { "no-connect", 'n', 0, G_OPTION_ARG_NONE, &app.no_connect,
-          "Do not open the serial port at the start", NULL },
         { 0 },
     };
     GtkApplication *gtk = gtk_application_new(APP_ID, G_APPLICATION_DEFAULT_FLAGS);

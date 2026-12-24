@@ -93,6 +93,7 @@ in seconds after being missed by every other check.
 | `tests/test_card.c` | Pure parts of `card.c`. Needs no card |
 | `MACHINE.md` | What the machine does and how that was established. Read before touching `link.c` |
 | `PORTING.md` | What is Linux-only, for a Mac build. Nothing in it has been compiled on a Mac |
+| `docs/` | The user guide, split the way the code is |
 
 John has the machine on the bench and tests against real hardware. When a
 question is about what the machine does, the answer is in his RomWBW checkout
@@ -550,6 +551,26 @@ blocks. Either would speed every transfer with no visible change.
 
 `WSKEYS` on his machine already solves the WordStar arrow keys, so that idea off
 the original list is moot.
+
+## Documentation
+
+`README.md` is what it is, what you need, how to start it and a short tour, and
+then links out. The rest of the guide is in `docs/`, **split the way the code
+is**, so that where an update goes is never a question:
+
+| Doc | Follows |
+|---|---|
+| `docs/copying.md` | the panels and the middle column, in `main.c` |
+| `docs/card.md` | `card.c` |
+| `docs/web-and-archives.md` | `web.c` and `arc.c` |
+| `docs/the-machine.md` | `link.c` |
+| `docs/settings.md` | settings and the terminal log |
+
+A change in behaviour and its documentation go in **one commit**. That is why
+this lives in the repository rather than in a GitHub wiki: a wiki is a separate
+repository, so it does not arrive with a clone and nothing ties a page to the
+commit that made it wrong. A wiki is still the right place for screenshots,
+which a code repository holds badly and which only John can take.
 
 ## Style
 

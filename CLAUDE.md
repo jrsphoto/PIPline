@@ -260,6 +260,24 @@ zeros and hands back a slightly shorter file; PIPLine does not, because `XM`
 over the serial port does not either, and the same file copied the two ways has
 to come out the same.
 
+### Testing a fetch means testing progress
+
+The crash above got through because the probe used to check `card_fetch_async`
+against cpmtools passed **NULL** for the progress callback, so `say_progress`
+returned at once and the path the window actually uses was never run. The window
+always passes a real one.
+
+A probe for this has to do two things the window does, or it proves nothing:
+
+* pass a real progress callback, and free the caller's own bookkeeping in the
+  done callback, which is what `card_fetched_one` does;
+* **keep the main loop running after done.** Quitting in the done callback
+  throws away anything still queued and hides the fault completely. That is why
+  the first attempt at reproducing this found nothing.
+
+Built with `-fsanitize=address`, that probe names the fault outright:
+heap-use-after-free in `tick`, on memory freed by `fetch_landed`.
+
 ### Checked against cpmtools
 
 His RomWBW checkout has cpmtools built at `RomWBW/Tools/Linux/`. Eleven files
@@ -287,11 +305,27 @@ Of the four ways offered, he chose being asked for the password, so:
 than guessing from its name, which is what keeps this PC's three fixed drives
 out of the list.
 
-### Threads
+### Threads, and the progress rule
 
 Not the serial worker, which would stall the port, and not the main thread,
 which would freeze the window while the password box is up. `card.c` uses a
 `GTask` thread and calls back in the main loop, the same as `arc.c`.
+
+**Progress must never arrive after the done callback.** The first copy off a
+card crashed on exactly this. Two rules, in both `card.c` and `arc.c`:
+
+* A progress message carries the callback and the user pointer **by value**,
+  never a pointer to the job. The job is freed when the task finishes, so a
+  message still in the queue holding a pointer to it reads freed memory.
+* It goes in with `g_idle_add_full(G_PRIORITY_DEFAULT, ...)`, the priority a
+  `GTask` finishes at, so the two stay in the order they were queued.
+  `g_idle_add` puts it at idle priority, **below** the completion, so the window
+  is told the copy has finished, frees its own bookkeeping, and is then told how
+  it was getting on.
+
+The serial side gets this ordering for nothing, because every message there goes
+through one `post()` queue at one priority. Anything new that reports progress
+from a thread has to earn it the same way these two do.
 
 A `Card` holds a mutex around every read. The pipe carries a request and then
 its answer, so two threads using it at once would read each other's bytes. The

@@ -659,15 +659,25 @@ typedef struct {
     gsize did, total;                   /* for the progress callback */
 } FetchJob;
 
+/*
+ * Progress has to cross to the main thread, and the two rules below are what
+ * stop it arriving after the job it belongs to has gone. Getting either wrong
+ * crashes on the first copy, which is how it was found.
+ *
+ * It carries the callback and the user pointer **by value**, not a pointer to
+ * the FetchJob. fetch_landed frees that job, so a tick still in the queue
+ * holding a pointer to it would be reading freed memory.
+ */
 typedef struct {
-    FetchJob *job;
+    CardProgress progress;
+    gpointer user;
     gsize done, total;
 } Tick;
 
 static gboolean tick(gpointer data)
 {
     Tick *t = data;
-    t->job->progress(t->done, t->total, t->job->user);
+    t->progress(t->done, t->total, t->user);
     g_free(t);
     return G_SOURCE_REMOVE;
 }
@@ -677,10 +687,19 @@ static void say_progress(FetchJob *j, gsize done, gsize total)
     if (!j->progress)
         return;
     Tick *t = g_new0(Tick, 1);
-    t->job = j;
+    t->progress = j->progress;
+    t->user = j->user;
     t->done = done;
     t->total = total;
-    g_idle_add(tick, t);                /* the window is on the other thread */
+    /*
+     * At the same priority a GTask finishes at, so the two stay in the order
+     * they were queued and no progress can arrive after the done callback.
+     * g_idle_add would put this at idle priority, below the completion, so the
+     * window would be told a copy had finished and then told how it was getting
+     * on, with its own bookkeeping already freed. The serial side gets this
+     * ordering for nothing, because every message there goes through one queue.
+     */
+    g_idle_add_full(G_PRIORITY_DEFAULT, tick, t, NULL);
 }
 
 static void fetch_thread(GTask *task, gpointer src, gpointer data, GCancellable *cancel)

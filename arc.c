@@ -86,9 +86,21 @@ static void work_free(Work *w)
     g_free(w);
 }
 
-/* Progress is reported from the thread, so it goes back through the main loop. */
+/*
+ * Progress is reported from the thread, so it goes back through the main loop.
+ * It carries the callback and the user pointer by value, and goes in at the
+ * priority a GTask finishes at, so that it cannot arrive after the done callback
+ * and cannot outlive the Work, which the task frees when it finishes.
+ *
+ * Nothing here was seen to go wrong, because say_entry is called before the
+ * file is written and that write gives the loop time to empty the queue. The
+ * same shape in card.c, where the last one was queued with nothing after it,
+ * crashed on the first copy off a card. Being right by accident of ordering is
+ * not worth keeping when being right costs two lines.
+ */
 typedef struct {
-    Work *w;
+    ArcProgress progress;
+    gpointer user;
     char *name;
     int done;
 } Tick;
@@ -96,7 +108,7 @@ typedef struct {
 static gboolean tick(gpointer data)
 {
     Tick *t = data;
-    t->w->progress(t->name, t->done, t->w->user);
+    t->progress(t->name, t->done, t->user);
     g_free(t->name);
     g_free(t);
     return G_SOURCE_REMOVE;
@@ -107,10 +119,11 @@ static void say_entry(Work *w, const char *name)
     if (!w->progress)
         return;
     Tick *t = g_new0(Tick, 1);
-    t->w = w;
+    t->progress = w->progress;
+    t->user = w->user;
     t->name = g_strdup(name);
     t->done = w->done;
-    g_idle_add(tick, t);
+    g_idle_add_full(G_PRIORITY_DEFAULT, tick, t, NULL);
 }
 
 static gboolean write_entry(struct archive *a, const char *path, GError **error)
